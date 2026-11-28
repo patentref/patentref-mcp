@@ -5,8 +5,10 @@ streamable HTTP served from that machine.
   patentref-mcp --http --port 8787    streamable HTTP at http://127.0.0.1:8787/mcp, on this machine
 
 Env: PATENTREF_API_KEY (the X-Api-Key value; never logged), PATENTREF_BASE (default https://patentref.io),
-PATENTREF_TIMEOUT (seconds, default 30). The server is a thin client: every tool returns the API's own JSON
-and states nothing of its own (PatentRef never-regress item 8).
+PATENTREF_TIMEOUT (seconds, default 30), PATENTREF_MCP_MODE (plan: the two tools search_api and run_plan in place of
+the 19 tools; see plan.py), PATENTREF_MCP_CACHE (the folder of plan mode's cached API spec). The server is a thin
+client: every tool returns the API's own JSON (run_plan cuts it to the rows and fields a step asks for) and states
+nothing of its own (PatentRef never-regress item 8).
 """
 import argparse
 import json
@@ -20,46 +22,40 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BeforeValidator, Field
 
-from . import __version__
+from . import __version__, plan
 
 BASE = os.environ.get("PATENTREF_BASE", "https://patentref.io").rstrip("/")
 TIMEOUT = float(os.environ.get("PATENTREF_TIMEOUT", "30"))
-USER_AGENT = "patentref-mcp/0.5.0"
+USER_AGENT = "patentref-mcp/0.6.0"
+MODES = ("tools", "plan")
 
+# What every tool shares, said once; what one tool does is in its own description.
 INSTRUCTIONS = (
-    "PatentRef serves the USPTO PatentsView granted-patent corpus with the PatentSearch v1 grammar plus expiry facts. "
-    "check_patent_status gives record facts (status, basis, as-of date, data version) and never a legal conclusion; "
-    "quote its `plain` sentence rather than paraphrasing it. search_patents takes the v1 q/f/s grammar "
-    "(https://patentref.io/llms-full.txt). Every answer carries data_version and as_of; cite them. "
-    "get_claim_tree gives one patent's claims as a tree with every span located by offsets in the claim text as published; "
-    "quote the claim text at those offsets, and read its flags as notes on the text, never as a conclusion about the claims. "
-    "get_patent_brief gives one patent in a fixed order cut to fit max_tokens (identity, status, each independent claim's "
-    "elements with their offsets, one line per dependent claim, the claim term keys; truncated and omitted say what the budget "
-    "left out); quote its text fields as given and cite a claim or element by its page and anchor (page#anchor). "
-    "The S1-D tools (experimental: get_patent_units, get_same_part_links, locate_text, search_units) give the problem a "
-    "patent states and the parts its claims name, each quoted with a locator, and the patents whose claims name the same "
-    "parts; quote the text at the locator. A stated unit is the patent's own sentence or clause found by a named cue rule; a "
-    "names_same_part link says only that both patents' claims name these part words; none_found means the rules found no "
-    "such sentence, not that the patent has none. "
-    "The rules tools (rep_required, fee_schedule, route_windows, pph_routes, ai_use_statement_required, grace_period, "
-    "rules_changelog, rules_index) answer rows of office rules, each with its official source URL and a verbatim quote, plus "
-    "rules_version and as_of; quote the row and its citation_url. They take an office, never an application number or a "
-    "priority date, and compute no date for an application."
+    "PatentRef serves the USPTO PatentsView granted-patent corpus with the PatentSearch v1 grammar, plus expiry records, "
+    "claim structure, S1-D (experimental) and patent office rules. Every answer carries data_version and as_of: cite "
+    "them. Quote text, offsets and locators as given rather than paraphrasing; the answers are record facts, never legal "
+    "conclusions. Every tool is read only. A tool that needs PATENTREF_API_KEY sends it as X-Api-Key, and each call is one "
+    "request of the key's allowance: 1,000 a month and 45 a minute on a free key; answers 400 and 404 count, 403 and 429 "
+    "do not. build_facts and search_disclosures send no key. An API error (400 bad argument, 403 missing or unknown key, "
+    "404 not found, 429 over the allowance) comes back as the tool error with the HTTP status and reason, with no retry."
+)
+PLAN_INSTRUCTIONS = (
+    "PatentRef serves US patent data at https://patentref.io/api/v1/: the PatentsView grammar, claim trees, expiry "
+    "records, S1-D (experimental) and patent office rules. Find operations with search_api, then send the GET requests "
+    "you need with run_plan, several steps in one plan. Every answer carries data_version and as_of: cite them. Quote "
+    "text as given; the answers are record facts, never legal conclusions. run_plan sends PATENTREF_API_KEY as X-Api-Key; "
+    "each HTTP request it sends is one request of the key's allowance: 1,000 a month and 45 a minute on a free key; "
+    "answers 400 and 404 count, 403 and 429 do not. An API error comes back in its step as the API's problem details, "
+    "with no retry. run_plan cuts an answer at 40,000 characters and stops the plan there."
 )
 
-# Every tool's description is its docstring as one paragraph, then one of these two notes on how it behaves. The key and
-# its allowance are documented at https://patentref.io/llms.txt (a free key: 1,000 requests a month; 400 and 404 count).
-KEYED = ("Read only. Needs PATENTREF_API_KEY; each call uses one request of the key's allowance (1,000 a month on a "
-         "free key). API errors (400 bad argument, 403 missing or unknown key, 404 not found, 429 over the allowance) "
-         "come back as the tool error with the HTTP status and reason, with no retry.")
-KEYLESS = ("Read only. Sends no API key, so it uses none of a key's allowance. API errors come back as the tool error with "
-           "the HTTP status and reason, with no retry.")
+# Each tool's description is its docstring as one paragraph and one of these notes; the instructions say the rest once
+# (the allowance of a key, what counts, the errors passed on). Key and allowance: https://patentref.io/llms.txt
+KEYED = "Needs PATENTREF_API_KEY; one request per call."
+KEYLESS = "Needs no API key."
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-
-mcp = FastMCP("patentref", instructions=INSTRUCTIONS, log_level="WARNING")
-if hasattr(getattr(mcp, "_mcp_server", None), "version"):
-    mcp._mcp_server.version = __version__   # serverInfo.version: this package's version, not the MCP SDK's
 logging.getLogger("httpx").setLevel(logging.WARNING)
+_TOOLS: list[tuple[Any, str, bool]] = []   # (function, title, needs the key), in the order tools/list gives them
 
 
 def summary(fn) -> str:
@@ -68,10 +64,11 @@ def summary(fn) -> str:
 
 
 def _tool(title: str, keyed: bool = True):
-    """Register a read-only tool under its function's name, with a title and its description."""
-    def register(fn):
-        return mcp.tool(title=title, description=f"{summary(fn)} {KEYED if keyed else KEYLESS}", annotations=READ_ONLY)(fn)
-    return register
+    """Record a read-only tool of the default mode, with its title and whether it needs the key."""
+    def record(fn):
+        _TOOLS.append((fn, title, keyed))
+        return fn
+    return record
 
 
 OfficeCode = Literal["US", "EP", "CN", "JP", "KR", "AU", "PCT"]
@@ -83,10 +80,10 @@ def _upper(v: Any) -> Any:
 
 
 PatentId = Annotated[str, Field(description=(
-    "A granted US patent number as PatentsView prints it, for example 10000000, D872010, RE31177 or PP36776. "
-    "A US prefix and lower case are accepted; no commas or spaces inside the number."))]
+    "A granted US patent number such as 10000000, D872010 or RE31177; a US prefix is accepted, commas are not."))]
 Office = Annotated[OfficeCode, BeforeValidator(_upper), Field(description=(
-    "The patent office code: US, EP, CN, JP, KR, AU, or PCT for the international phase. Lower case is accepted."))]
+    "The office: US, EP, CN, JP, KR, AU or PCT; lower case is accepted."))]
+CURSOR = "The paging cursor: next_after of the previous page. Omitted: the top of the list."
 
 
 class ApiError(Exception):
@@ -139,37 +136,32 @@ def _pid(patent_id: str) -> str:
 @_tool("Patent status record")
 def check_patent_status(patent_id: PatentId) -> dict[str, Any]:
     """Get the expiry and maintenance-fee status record of one granted US patent: status (active, expired_term,
-    expired_fee_nonpayment, withdrawn or unknown), its basis, reinstatement_possible with its legal basis, as_of,
-    data_version, a versioned permalink, a one-sentence `plain` statement and next_steps. Record facts, not a legal
-    opinion. Use it for one known patent number; use search_patents with the "lapse" field group for the status of many
-    patents at once, and get_patent_brief for the claims together with the status."""
+    expired_fee_nonpayment, withdrawn or unknown), basis, reinstatement_possible, as_of, data_version, permalink, a
+    one-sentence `plain` statement to quote, and next_steps; record facts, not a legal opinion. For many patents use
+    search_patents with the "lapse" fields; with the claims, get_patent_brief."""
     return _call(f"/api/v1/lapse/status/{_pid(patent_id)}/")
 
 
 @_tool("Search US patents")
 def search_patents(
     q: Annotated[dict[str, Any], Field(description=(
-        'The query: one JSON object with exactly one key, for example {"patent_title": "laser"} or '
-        '{"_and": [{"_gte": {"patent_date": "2015-01-01"}}, {"cpc_current.cpc_group_id": "H01S3/00"}]}.'))],
+        'The query: one JSON object with one key, for example {"_text_any": {"patent_title": "laser"}} or '
+        '{"_gte": {"patent_date": "2015-01-01"}}.'))],
     f: Annotated[list[str] | None, Field(description=(
-        'The fields to return, for example ["patent_id", "patent_title", "patent_date"]; add "lapse" for the expiry '
-        "fields. Omitted: the API's default fields."))] = None,
+        'Fields to return, for example ["patent_id", "patent_title", "patent_date"]; "lapse" adds the expiry fields. '
+        "Omitted: the default fields."))] = None,
     s: Annotated[list[dict[str, str]] | None, Field(description=(
-        'The sort, a list of {field: "asc" or "desc"}, for example [{"patent_date": "desc"}]. Omitted: the API\'s '
-        "default order."))] = None,
-    size: Annotated[int, Field(description=(
-        "Rows per page, 1 to 1000; a value outside that range is moved to the nearest limit."))] = 25,
+        'The sort, for example [{"patent_date": "desc"}]. Omitted: the default order.'))] = None,
+    size: Annotated[int, Field(description="Rows per page, 1 to 1000 (moved into range).")] = 25,
     after: Annotated[list[Any] | None, Field(description=(
-        "The paging cursor: the sort values of the last row of the previous page. Omitted: the top of the list."))] = None,
+        "The paging cursor: the last row's sort values. Omitted: the top of the list."))] = None,
 ) -> dict[str, Any]:
-    """Search granted US patents by field values with the PatentSearch v1 query grammar and return the matching rows, a
-    page at a time. Use it to find patents by title words, dates, CPC class, assignee, inventor or other fields; use
-    similar_patents to rank patents by closeness to a passage of text, check_patent_status for one known number, and
-    search_disclosures for PatentRef registry records rather than patents. Query operators: _eq, _neq, _gt, _gte, _lt,
-    _lte, _begins, _contains, _text_all, _text_any, _text_phrase, _and, _or, _not; dotted names reach nested fields.
-    The "lapse" field group adds expiry_status, expiry_date_estimated, expiry_basis, reinstatement_possible, fee_status
-    and lapse_date. For the next page, pass the last row's sort values as after. Field names and the full grammar:
-    https://patentref.io/llms-full.txt."""
+    """Search granted US patents by field values with the PatentSearch v1 grammar and return matching rows a page at a
+    time: by title words, dates, CPC class, assignee, inventor or other fields. Operators: _eq, _neq, _gt, _gte, _lt, _lte,
+    _begins, _contains, _text_all, _text_any, _text_phrase, _and, _or, _not; dotted names reach nested fields; the "lapse"
+    field group adds expiry_status, expiry_date_estimated, expiry_basis, reinstatement_possible, fee_status and
+    lapse_date. Fields and grammar: https://patentref.io/llms-full.txt. To rank by a passage of text use similar_patents;
+    for one number, check_patent_status."""
     params = {"q": json.dumps(q), "o": json.dumps({"size": max(1, min(int(size), 1000)), **({"after": after} if after else {})})}
     if f:
         params["f"] = json.dumps(f)
@@ -181,27 +173,23 @@ def search_patents(
 @_tool("Patents similar to a text")
 def similar_patents(
     text: Annotated[str, Field(description=(
-        "The passage to match, for example a title and abstract, or a claim; up to 4,000 characters, the rest is cut."))],
-    n: Annotated[int, Field(description=(
-        "How many patents to return, 1 to 20; a value outside that range is moved to the nearest limit."))] = 20,
+        "The passage to match, such as a title and abstract or a claim; up to 4,000 characters, the rest is cut."))],
+    n: Annotated[int, Field(description="How many patents to return, 1 to 20 (moved into range).")] = 20,
 ) -> dict[str, Any]:
-    """Rank granted US patents by how close their title and abstract are to a passage of text, and return the n nearest
-    with data_version and as_of. Use it when you have a description, an abstract or a claim and want related patents;
-    use search_patents for exact filters such as dates, classes or names. The ranking is full-text bm25 over titles and
-    abstracts, searched with the rarest words of the text, so the answer is a record of what the data holds, not a
-    search opinion."""
+    """Rank granted US patents by how close their title and abstract are to a passage of text (full-text bm25, searched
+    with the text's rarest words) and return the n nearest with data_version and as_of: a record of what the data holds,
+    not a search opinion. For exact filters such as dates, classes or names use search_patents; for patents whose claims
+    name the same parts, get_same_part_links."""
     return _call("/api/v1/lapse/similar", {"text": text[:4000], "n": max(1, min(int(n), 20))})
 
 
 @_tool("Claim tree of a patent")
 def get_claim_tree(patent_id: PatentId) -> dict[str, Any]:
-    """Get every claim of one granted US patent as a tree parsed from the claim text the USPTO published: per claim its
-    number, category, dependency, preamble, transition, elements, term mentions (each "the" or "said" phrase linked to
-    its earlier mention), claim references and flags, with structure_version, data_version, text_data_version and
-    as_of. Every part carries start and end offsets into its claim's text (text[start:end] is the part). Use it when
-    you need all claims in full detail; use get_patent_brief for a shorter answer that fits a token budget, and
-    check_patent_status for the status alone. Flags are notes on the text and the data, not conclusions about the
-    claims. A patent without claim text in the data answers 404."""
+    """Get every claim of one granted US patent as a tree parsed from the published claim text: per claim its number,
+    category, dependency, preamble, transition, elements, term mentions (each "the" or "said" phrase linked to its earlier
+    mention), claim references and flags, with structure_version, data_version, text_data_version and as_of; every part
+    has start and end offsets into its claim's text. Flags are notes on the text, not conclusions about the claims; no
+    claim text answers 404. For a shorter answer within a token budget use get_patent_brief."""
     return _call(f"/api/v1/structure/claims/{_pid(patent_id)}/")
 
 
@@ -209,16 +197,12 @@ def get_claim_tree(patent_id: PatentId) -> dict[str, Any]:
 def get_patent_brief(
     patent_id: PatentId,
     max_tokens: Annotated[int, Field(description=(
-        "The token budget, 300 to 32000, counted as the UTF-8 bytes of the answer / 3, rounded up; a value outside "
-        "that range is moved to the nearest limit."))] = 2000,
+        "The token budget, 300 to 32000 (moved into range), counted as the answer's UTF-8 bytes / 3."))] = 2000,
 ) -> dict[str, Any]:
-    """Get a brief of one granted US patent that fits a token budget, in a fixed order: identity and dates, the status
-    record with its basis, each independent claim as its elements with start and end offsets into the claim text, one
-    line per dependent claim, and the claim term keys. The brief stops at the item that would go over max_tokens;
-    truncated and omitted say what was left out, and tokens gives its size, never over max_tokens. Every claim and
-    element carries an anchor: page + "#" + anchor opens it on the record page. Quotes are the claim text as
-    published. Use it to read or summarize a patent within a context budget; use get_claim_tree for all claims in full
-    structure, and check_patent_status for the status alone."""
+    """Get a brief of one granted US patent cut to fit a token budget, in a fixed order: identity and dates, the status
+    record, each independent claim as its elements with offsets, one line per dependent claim, and the claim term keys.
+    truncated and omitted say what was left out; tokens gives its size, never over max_tokens. Every claim and element has
+    an anchor: page + "#" + anchor opens it on the record page. For all claims in full use get_claim_tree."""
     return _call(f"/api/v1/structure/brief/{_pid(patent_id)}/", {"max_tokens": max(300, min(int(max_tokens), 32000))})
 
 
@@ -229,34 +213,27 @@ TextField = Literal["claims", "brief_summary", "detail_description"]
 @_tool("Problems and parts of a patent (S1-D, experimental)")
 def get_patent_units(
     patent_id: PatentId,
-    types: Annotated[list[UnitType] | None, Field(description=(
-        "The unit types to return: Component (a part the claims name) and StatedProblem (the problem the patent states). "
-        "Omitted: both."))] = None,
+    types: Annotated[list[UnitType] | None, Field(description="The unit types to return. Omitted: both.")] = None,
 ) -> dict[str, Any]:
-    """Get the S1-D units of one granted US patent (experimental): the parts its claims name (unit type Component, the
-    claim's own words with the part in normal form) and the problem it states (unit type StatedProblem, the patent's own
-    sentence or clause in its brief summary or the background, found by a named cue rule), each with a locator
-    {patent_id, field, sequence, start, end}; quote the text at the locator. none_found means the rules found no such
-    sentence, not that the patent has none. Every answer says experimental true and names s1d_version. Use it to read the
-    problem a patent states and the parts it claims; use get_same_part_links for the patents whose claims name the same
-    parts, locate_text to read a locator back, and get_claim_tree for the claims in full."""
+    """Get the S1-D units of one granted US patent (experimental): the parts its claims name (Component, the part in
+    normal form) and the problem it states (StatedProblem, its own sentence or clause found by a named cue rule), each with
+    a locator {patent_id, field, sequence, start, end}. none_found means the rules found no such sentence, not that the
+    patent has none; answers say experimental true and name s1d_version. For patents naming the same parts use
+    get_same_part_links; to read a locator, locate_text."""
     return _call(f"/api/v1/structure/units/{_pid(patent_id)}/", {"types": ",".join(types)} if types else None)
 
 
 @_tool("Patents naming the same parts (S1-D, experimental)")
 def get_same_part_links(
     patent_id: PatentId,
-    size: Annotated[int, Field(description=(
-        "Links per page, 1 to 100; a value outside that range is moved to the nearest limit."))] = 20,
-    after: Annotated[list[Any] | None, Field(description=(
-        "The paging cursor: next_after of the previous page, [shared_count, patents_with_key_total, patent_number, rank]. "
-        "Omitted: the top of the list."))] = None,
+    size: Annotated[int, Field(description="Links per page, 1 to 100 (moved into range).")] = 20,
+    after: Annotated[list[Any] | None, Field(description=CURSOR)] = None,
 ) -> dict[str, Any]:
     """Get the granted US patents whose claims name the same parts as one patent (S1-D names_same_part, experimental),
-    ranked by the number of shared parts, then by how many patents name those parts (fewer before more), then by patent
-    number, a page at a time; each link lists up to 10 shared parts with their quotes and locators in both patents. A
-    link says only that both patents' claims name these part words. For the next page pass next_after as after. Use
-    get_patent_units for one patent's own parts and problems, and similar_patents to rank patents by a passage of text."""
+    ranked by shared parts, then by fewer patents naming those parts, then by patent number, a page at a time; each link
+    lists up to 10 shared parts with their quotes and locators in both patents. A link says only that both patents' claims
+    name these part words. For one patent's own parts use get_patent_units; to rank patents by a passage of text,
+    similar_patents."""
     o: dict[str, Any] = {"size": max(1, min(int(size), 100))}
     if after:
         o["after"] = after
@@ -266,17 +243,14 @@ def get_same_part_links(
 @_tool("Text at a locator (S1-D, experimental)")
 def locate_text(
     patent_id: PatentId,
-    field: Annotated[TextField, Field(description=(
-        "The text the locator points into: claims, brief_summary or detail_description."))],
-    sequence: Annotated[int, Field(description=(
-        "The claim_sequence for claims, the row for brief_summary and detail_description, as the locator gives it."))],
-    start: Annotated[int, Field(description="The start offset in that text, as the locator gives it.")],
-    end: Annotated[int, Field(description=(
-        "The end offset in that text, as the locator gives it; at most 2,000 characters after start."))],
+    field: Annotated[TextField, Field(description="The text the locator points into.")],
+    sequence: Annotated[int, Field(description="The locator's sequence: the claim_sequence, or the row of the text.")],
+    start: Annotated[int, Field(description="The locator's start offset.")],
+    end: Annotated[int, Field(description="The locator's end offset, at most 2,000 characters after start.")],
 ) -> dict[str, Any]:
-    """Get the text at one S1-D locator (experimental): the field of one granted US patent at sequence, from start to
-    end, up to 2,000 characters. Use it to quote or check a unit or a shared part that get_patent_units,
-    get_same_part_links or search_units returned, and quote the text it gives; use get_claim_tree for whole claims."""
+    """Get the text at one S1-D locator (experimental): the field of one granted US patent at sequence, from start to end,
+    up to 2,000 characters. Use it to quote or check a unit or shared part from get_patent_units, get_same_part_links or
+    search_units; for whole claims use get_claim_tree."""
     return _call("/api/v1/structure/locate/", {"patent_id": _pid(patent_id), "field": field, "sequence": int(sequence),
                                                "start": int(start), "end": int(end)})
 
@@ -284,22 +258,17 @@ def locate_text(
 @_tool("Search problems and parts (S1-D, experimental)")
 def search_units(
     q: Annotated[dict[str, Any], Field(description=(
-        'The query: one JSON object, for example {"patent_id": ["10034028", "7861317"]} or {"part": "drive motor"} or '
-        '{"_and": [{"type": "StatedProblem"}, {"patent_id": "10034028"}]}; type, cue and section filter it.'))],
-    f: Annotated[list[str] | None, Field(description=(
-        "The unit fields to return. Omitted: the API's default fields."))] = None,
+        'The query, for example {"part": "drive motor"} or {"_and": [{"type": "StatedProblem"}, {"patent_id": "1"}]}.'))],
+    f: Annotated[list[str] | None, Field(description="The unit fields to return. Omitted: the default fields.")] = None,
     s: Annotated[list[dict[str, str]] | None, Field(description=(
-        'The sort, a list of {field: "asc" or "desc"}, patent_id before the others. Omitted: the API\'s default order.'))] = None,
-    size: Annotated[int, Field(description=(
-        "Rows per page, 1 to 100; a value outside that range is moved to the nearest limit."))] = 25,
-    after: Annotated[list[Any] | None, Field(description=(
-        "The paging cursor: next_after of the previous page. Omitted: the top of the list."))] = None,
+        'The sort, [{field: "asc" or "desc"}], patent_id before the others. Omitted: the default order.'))] = None,
+    size: Annotated[int, Field(description="Rows per page, 1 to 100 (moved into range).")] = 25,
+    after: Annotated[list[Any] | None, Field(description=CURSOR)] = None,
 ) -> dict[str, Any]:
-    """Search S1-D units across granted US patents (experimental) with the PatentsView grammar: q names patent_id (a
-    value or a list of up to 100) or part (a part in normal form), and type, cue and section filter it; plain values,
-    _eq, and _and or _or on one field. Each row is a unit with its text and locator; total_hits_exact and budget_reached
-    say how far the count goes. For the next page pass next_after as after. Use get_patent_units for one patent, and
-    get_same_part_links for ranked links between patents."""
+    """Search S1-D units across granted US patents (experimental) in the PatentsView grammar: q names patent_id (a value or
+    a list of up to 100) or part (in normal form), and type, cue and section filter it; plain values, _eq, and _and or _or
+    on one field. Each row is a unit with its text and locator; total_hits_exact and budget_reached say how far the count
+    goes. For one patent use get_patent_units; for ranked links between patents, get_same_part_links."""
     params = {"q": json.dumps(q), "o": json.dumps({"size": max(1, min(int(size), 100)), **({"after": after} if after else {})})}
     if f:
         params["f"] = json.dumps(f)
@@ -315,122 +284,214 @@ def _rules(tool_path: str, **params: str | None) -> dict[str, Any]:
 @_tool("Office representation rules")
 def rep_required(
     office: Office,
-    act: Annotated[str | None, Field(description=(
-        "One act of the representation vocabulary that rules_index lists. Omitted: every act."))] = None,
+    act: Annotated[str | None, Field(description="One act of the vocabulary rules_index lists. Omitted: every act.")] = None,
 ) -> dict[str, Any]:
     """List the representation rules of a patent office: whether and when an applicant must act through a registered
-    agent, each row with its official source URL and a verbatim quote. Use it for questions about needing a local
-    agent; use fee_schedule for fees, route_windows for time limits, and rules_index for the offices and the act
-    vocabulary. office takes US, EP, CN, JP, KR, AU or PCT."""
+    agent, each row with its official source URL and a verbatim quote. For fees use fee_schedule; for time limits,
+    route_windows; for the offices and acts, rules_index."""
     return _rules("rep_required/", office=office, act=act)
 
 
 @_tool("Office fee schedule")
 def fee_schedule(
     office: Office,
-    as_of: Annotated[str | None, Field(description=(
-        "The date the fees apply on, YYYY-MM-DD. Omitted: today (UTC)."))] = None,
+    as_of: Annotated[str | None, Field(description="The date the fees apply on, YYYY-MM-DD. Omitted: today (UTC).")] = None,
 ) -> dict[str, Any]:
-    """List the official fees of a patent office in force on a date: filing, search, examination, grant, renewal and
-    other fees with their amounts, currency and entity tiers as the cited schedule prints them, each row with its
-    official source URL and a verbatim quote. A row is in force when effective_from <= as_of < effective_to. Use it for
-    what an office charges; use rep_required for agent rules and route_windows for time limits. office takes US, EP,
-    CN, JP, KR, AU or PCT."""
+    """List the official fees of a patent office in force on a date: filing, search, examination, grant, renewal and other
+    fees with amounts, currency and entity tiers as the cited schedule prints them, each row with its official source URL
+    and a verbatim quote; a row is in force when effective_from <= as_of < effective_to. For agent rules use rep_required;
+    for time limits, route_windows."""
     return _rules("fee_schedule/", office=office, as_of=as_of)
 
 
 @_tool("Office time windows")
 def route_windows(office: Office) -> dict[str, Any]:
     """List the generic time windows of a patent office, such as the PCT national phase time limit in months from the
-    priority date, each row with its official source URL and a verbatim quote. Use it to learn how long a period an
-    office allows; it never computes a last day for a specific application and takes no application number or date.
-    Use fee_schedule for fees and pph_routes for Patent Prosecution Highway routes. office takes US, EP, CN, JP, KR,
-    AU or PCT."""
+    priority date, each row with its official source URL and a verbatim quote. It never computes a last day for an
+    application and takes no application number or date. For fees use fee_schedule; for PPH routes, pph_routes."""
     return _rules("route_windows/", office=office)
 
 
 @_tool("Patent Prosecution Highway routes")
 def pph_routes(
     from_office: Annotated[OfficeCode, BeforeValidator(_upper), Field(description=(
-        "The office whose work product the PPH request relies on: US, EP, CN, JP, KR, AU or PCT. Lower case is "
-        "accepted."))],
+        "The office whose work the request relies on: US, EP, CN, JP, KR, AU or PCT; lower case is accepted."))],
     to_office: Annotated[OfficeCode, BeforeValidator(_upper), Field(description=(
-        "The office the PPH request is filed with: US, EP, CN, JP, KR, AU or PCT. Lower case is accepted."))],
+        "The office the request is filed with: US, EP, CN, JP, KR, AU or PCT; lower case is accepted."))],
 ) -> dict[str, Any]:
     """List the Patent Prosecution Highway (PPH) rows of to_office whose cited source names from_office as a partner
-    office, each with its official source URL and a verbatim quote, and to_office_pph_rows, the number of PPH rows held
-    for to_office. Use it to see whether work done at one office can support a PPH request at another; use
-    route_windows for time limits. An empty list means no PPH row of to_office names from_office."""
+    office, each with its official source URL and a verbatim quote, and to_office_pph_rows, the number of PPH rows held for
+    to_office; an empty list means no PPH row of to_office names from_office. For time limits use route_windows."""
     return _rules("pph_routes/", from_office=from_office, to_office=to_office)
 
 
 @_tool("Office AI-use statement rules")
 def ai_use_statement_required(office: Office) -> dict[str, Any]:
-    """List the rows on whether a patent office requires a statement on the use of AI, each with its official source
-    URL and a verbatim quote. An empty answer means the data holds no cited rule for that office; nothing follows from
-    its absence. Use it for AI-use statement rules; use rep_required, fee_schedule or grace_period for the other rules
-    of an office. office takes US, EP, CN, JP, KR, AU or PCT."""
+    """List the rows on whether a patent office requires a statement on the use of AI, each with its official source URL
+    and a verbatim quote; an empty answer means the data holds no cited rule for that office, and nothing follows from its
+    absence. For the other rules of an office use rep_required, fee_schedule or grace_period."""
     return _rules("ai_use_statement_required/", office=office)
 
 
 @_tool("Office grace period law")
 def grace_period(office: Office) -> dict[str, Any]:
-    """List what the cited law of a patent office says about disclosures made before filing (the grace period), each
-    row with its official source URL and a verbatim quote. Citations only: it does not say whether any disclosure falls
-    inside the period. Use it to read an office's grace period text; use search_disclosures to find dated public
-    disclosures in the PatentRef registry, and route_windows for other time limits. office takes US, EP, CN, JP, KR,
-    AU or PCT."""
+    """List what the cited law of a patent office says about disclosures made before filing (the grace period), each row
+    with its official source URL and a verbatim quote; citations only, it does not say whether a disclosure falls inside
+    the period. For dated public disclosures in the PatentRef registry use search_disclosures; for other time limits,
+    route_windows."""
     return _rules("grace_period/", office=office)
 
 
 @_tool("Rules data changelog")
 def rules_changelog(
     since: Annotated[str | None, Field(description=(
-        "A version x.y.z or a date YYYY-MM-DD; only releases after it are listed. Omitted: every release."))] = None,
+        "A version x.y.z or a date YYYY-MM-DD; only later releases are listed. Omitted: every release."))] = None,
 ) -> dict[str, Any]:
-    """List the releases of the patent office rules data from newest to oldest, each with its version, date and the
-    rows it added, closed, changed or removed. Use it to see what changed since a version or date you used before; use
-    rules_index for the current version, the offices and the vocabulary."""
+    """List the releases of the patent office rules data from newest to oldest, each with its version, date and the rows
+    it added, closed, changed or removed. For the current version, the offices and the vocabulary use rules_index."""
     return _rules("changelog/", since=since)
 
 
 @_tool("Rules data index")
 def rules_index() -> dict[str, Any]:
     """Describe the patent office rules data: its version and as_of date, the offices it holds with their row counts by
-    rule kind, each rules tool with its parameters, and the act vocabulary. Call it before the other rules tools to
-    learn which offices and act values exist; use rules_changelog for the history of changes. Takes no arguments, so
-    nothing can be filtered here."""
+    rule kind, each rules tool with its parameters, and the act vocabulary. Call it before the other rules tools to learn
+    the offices and acts; for the history of changes use rules_changelog. Takes no arguments."""
     return _rules("")
 
 
 @_tool("Data build facts", keyed=False)
 def build_facts() -> dict[str, Any]:
     """Get the facts of the patent data build the API serves now: data_version, as_of, refreshed_at, the snapshot hash,
-    superseded versions and the table delta. Use it to cite or check which data an answer came from, or to see when
-    the data was last refreshed; it holds no patent data (use search_patents or check_patent_status) and no rules data
-    (use rules_index). Takes no arguments."""
+    superseded versions and the table delta. Use it to cite or check which data an answer came from; for patents use
+    search_patents, for rules rules_index. Takes no arguments."""
     return _call("/api/v1/meta/", keyed=False)
 
 
 @_tool("Search registry disclosures", keyed=False)
 def search_disclosures(
     q: Annotated[str, Field(description=(
-        'Web search syntax: words, "a phrase", -word to leave a word out, or between alternatives; up to 200 '
-        "characters, the rest is cut."))],
+        'Web search syntax: words, "a phrase", -word to leave a word out, or between alternatives; up to 200 characters.'))],
 ) -> dict[str, Any]:
-    """Search the public records of the PatentRef registry (dated technical disclosures) whose title or abstract match
-    q, from newest to oldest, up to 20. Each record carries its permalink (https://patentref.io/r/ and the record's
-    id), server_time, bundle_hash and proof_status; the submitter's text is inside user_content, as entered. A record
-    shows what was published and when, not a patent or an opinion. Use it to find disclosures; use search_patents or
-    similar_patents to find patents."""
+    """Search the public records of the PatentRef registry (dated technical disclosures) whose title or abstract match q,
+    newest to oldest, up to 20; each carries its permalink (https://patentref.io/r/ and the record's id), server_time,
+    bundle_hash and proof_status, with the submitter's text inside user_content as entered. A record shows what was
+    published and when, not a patent or an opinion. To find patents use search_patents or similar_patents."""
     return _call("/registry/search", {"q": q.strip()[:200]}, keyed=False)
+
+
+# ------------------------------------------------------------------ plan mode (PATENTREF_MCP_MODE=plan)
+
+def _as_text(v: Any) -> Any:
+    """search_api's query as text, whatever was sent, so that no refusal of the call quotes it back."""
+    if v is None or isinstance(v, str):
+        return v or ""
+    try:
+        return str(v)[:1000]
+    except RecursionError:
+        return ""
+
+
+def _as_limit(v: Any) -> int:
+    """search_api's limit as a whole number; one that is not a whole number counts as the default, 5."""
+    if isinstance(v, str) and v.strip().lstrip("+-").isdigit() and len(v.strip()) < 10:
+        v = int(v.strip())
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        return 5
+    return max(1, min(int(v), 20))
+
+
+async def search_api(
+    query: Annotated[str, BeforeValidator(_as_text), Field(description="Words and filters.")] = "",
+    limit: Annotated[int, BeforeValidator(_as_limit), Field(description="1 to 20.")] = 5,
+) -> dict[str, Any]:
+    """Search the PatentRef OpenAPI spec and get compact matches (method, path, summary, typed parameters, response shape)
+    to use with run_plan. query: words plus path:<part or glob>, tag:<name>, method:<GET|POST|any> (default GET); an empty
+    query lists the tags. Reads a cached copy, renewed daily; needs no API key."""
+    try:
+        spec = await plan.load(BASE, TIMEOUT, USER_AGENT)
+    except plan.PlanError as e:
+        raise ApiError(str(e)) from None
+    return plan.search_query(spec, query, limit)
+
+
+# run_plan's input schema, written out: run_plan takes steps as sent and plan.check_plan checks them, so that no refusal
+# quotes the call back (pydantic's own errors repeat the input, which could hold the key).
+RUN_PLAN_INPUT = {
+    "properties": {"steps": {
+        "description": "In order; a paged s sort ends with a unique field.",
+        "items": {
+            "properties": {"path": {"type": "string"}, "params": {"type": "object"},
+                           "fields": {"items": {"type": "string"}, "type": "array"},
+                           "pages": {"maximum": plan.MAX_PAGES, "type": "integer"},
+                           "max_items": {"maximum": plan.MAX_ITEMS, "type": "integer"}},
+            "required": ["path"], "type": "object"},
+        "maxItems": plan.MAX_STEPS, "type": "array"}},
+    "required": ["steps"], "type": "object"}
+
+
+async def run_plan(steps: object = None) -> dict[str, Any]:   # object, not Any: MCP SDK 1.10 runs issubclass on it
+    """Run up to 20 GET requests to PatentRef paths under /api/v1/ found with search_api, in order; each step returns its
+    status, items cut to fields, the next cursor or the API's error. Needs PATENTREF_API_KEY; each HTTP request, pages
+    included, counts against the key's limits; a 403 or 429 stops the plan. Calls only the API's host; runs no code."""
+    try:
+        return await plan.run(steps, BASE, _key(), TIMEOUT, USER_AGENT)
+    except plan.PlanError as e:
+        raise ApiError(str(e)) from None
+    except Exception as e:   # named by its class alone, so that no text of the call or the key comes back
+        raise ApiError(f"run_plan failed: {e.__class__.__name__}") from None
+
+
+def _plain(schema: Any) -> None:
+    """Drops, in place, the "title" keys pydantic writes into a JSON schema (Patent Id, search_patentsArguments)."""
+    if isinstance(schema, dict):
+        if isinstance(schema.get("title"), str):
+            del schema["title"]
+        for v in schema.values():
+            _plain(v)
+    elif isinstance(schema, list):
+        for v in schema:
+            _plain(v)
+
+
+def build_server(mode: str = "tools") -> FastMCP:
+    """The server of one mode: tools, the 19 tools; plan, search_api and run_plan."""
+    server = FastMCP("patentref", instructions=PLAN_INSTRUCTIONS if mode == "plan" else INSTRUCTIONS, log_level="WARNING")
+    if hasattr(getattr(server, "_mcp_server", None), "version"):
+        server._mcp_server.version = __version__   # serverInfo.version: this package's version, not the MCP SDK's
+    if mode == "plan":
+        for fn, title in ((search_api, "Search the API spec"), (run_plan, "Run GET requests")):
+            server.tool(title=title, description=summary(fn), annotations=READ_ONLY)(fn)
+    else:
+        for fn, title, keyed in _TOOLS:
+            server.tool(title=title, description=f"{summary(fn)} {KEYED if keyed else KEYLESS}", annotations=READ_ONLY)(fn)
+    manager = getattr(server, "_tool_manager", None)
+    for t in (manager.list_tools() if manager is not None else []):
+        if t.name == "run_plan":
+            t.parameters = json.loads(json.dumps(RUN_PLAN_INPUT))
+        _plain(t.parameters)
+        _plain(getattr(t, "output_schema", None))
+    return server
+
+
+def _mode() -> str:
+    m = os.environ.get("PATENTREF_MCP_MODE", "").strip().lower() or "tools"
+    if m not in MODES:
+        print(f"patentref-mcp: PATENTREF_MCP_MODE={m!r} is neither tools nor plan; serving the 19 tools", file=sys.stderr)
+        return "tools"
+    return m
+
+
+MODE = _mode()
+mcp = build_server(MODE)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="patentref-mcp",
-        description="PatentRef MCP server. It runs on this machine and sends each tool call to the PatentRef API as one "
-                    "HTTPS request. stdio by default; --http serves streamable HTTP from this machine instead.")
+        description="PatentRef MCP server. It runs on this machine and sends each tool call to the PatentRef API over "
+                    "HTTPS. stdio by default; --http serves streamable HTTP from this machine instead. "
+                    "PATENTREF_MCP_MODE=plan serves two tools, search_api and run_plan, in place of the 19.")
     ap.add_argument("--http", action="store_true",
                     help="serve streamable HTTP at http://HOST:PORT/mcp from this machine instead of stdio")
     ap.add_argument("--host", default="127.0.0.1", help="the address to listen on with --http (default 127.0.0.1)")

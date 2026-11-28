@@ -1,6 +1,6 @@
 """End-to-end smoke test over stdio: starts the server as a child process, speaks MCP to it (initialize,
-tools/list, check_patent_status, similar_patents) and prints the transcript. The key comes from the
-environment and never appears in the output.
+tools/list, check_patent_status, similar_patents; in plan mode search_api and run_plan) and prints the
+transcript. The key comes from the environment and never appears in the output.
 
   python3 -m patentref_mcp.smoke 10000364 [--http http://127.0.0.1:8787/mcp]
 """
@@ -38,9 +38,14 @@ async def _drive(session, pid, transport):
     init = await session.initialize()
     print(f"[{transport}] initialize -> server {init.serverInfo.name} {init.serverInfo.version}, protocol {init.protocolVersion}")
     tools = await session.list_tools()
-    print(f"[{transport}] tools/list -> {[t.name for t in tools.tools]}")
-    for name, args in (("check_patent_status", {"patent_id": pid}),
-                       ("similar_patents", {"text": "coherent ladar using intra-pixel quadrature detection", "n": 3})):
+    names = [t.name for t in tools.tools]
+    print(f"[{transport}] tools/list -> {names}")
+    calls = (("check_patent_status", {"patent_id": pid}),
+             ("similar_patents", {"text": "coherent ladar using intra-pixel quadrature detection", "n": 3}))
+    if "run_plan" in names:   # plan mode (PATENTREF_MCP_MODE=plan)
+        calls = (("search_api", {"query": "patent status", "limit": 2}),
+                 ("run_plan", {"steps": [{"path": f"/api/v1/lapse/status/{pid}/"}]}))
+    for name, args in calls:
         res = await session.call_tool(name, args)
         print(f"[{transport}] tools/call {name} {json.dumps(args)} -> isError={res.isError}")
         for c in res.content:

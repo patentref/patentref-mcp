@@ -1,2 +1,3 @@
-# The sdist carries what its tests read besides the package: the changelog and the MCP Registry entry.
-include CHANGELOG.md server.json
+# The sdist carries what its tests read besides the package: the changelog and the MCP Registry entry; and plan mode's
+# bundled copy of the API spec.
+include CHANGELOG.md server.json patentref_mcp/openapi_snapshot.json.gz

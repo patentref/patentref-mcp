@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "patentref-mcp"
-version = "0.5.0"
-description = "MCP server for the PatentRef API: check_patent_status, search_patents, similar_patents, get_claim_tree, get_patent_brief, the S1-D tools (experimental) and the rules tools, over stdio or streamable HTTP"
+version = "0.6.0"
+description = "MCP server for the PatentRef API: 19 tools (patent status, search, claim trees, briefs, S1-D, office rules) or, in plan mode, search_api and run_plan, over stdio or streamable HTTP"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -24,6 +24,9 @@ patentref-mcp = "patentref_mcp.server:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["patentref_mcp*"]
+
+[tool.setuptools.package-data]
+patentref_mcp = ["openapi_snapshot.json.gz"]
 
 [tool.ruff]
 line-length = 130

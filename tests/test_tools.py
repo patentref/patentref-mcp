@@ -1,6 +1,6 @@
-"""The 19 tools of patentref-mcp: their names and arguments as in 0.4.0 and the four S1-D tools of 0.5.0, their
-descriptions and annotations, the request each one sends (httpx is replaced by a fake: no network), the errors it passes
-on, and the files that state the version.
+"""The 19 tools of patentref-mcp (the default mode): their names and arguments as in 0.4.0 and the four S1-D tools of
+0.5.0, their input schemas as in 0.5.0 apart from text, their descriptions and annotations, the request each one sends
+(httpx is replaced by a fake: no network), the errors it passes on, and the files that state the version.
 
     python -m pytest -q
 """
@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from patentref_mcp import __version__, server  # noqa: E402
+
+SERVER = server.build_server("tools")   # the default mode, whatever PATENTREF_MCP_MODE says in this environment
 
 # The tools and their arguments as patentref-mcp 0.4.0 listed them (tools/list of the published 0.4.0 wheel):
 # name -> (argument names in order, required arguments, defaults). Renaming or dropping any of them breaks users.
@@ -49,6 +51,50 @@ INTERFACE_0_5_0 = {
 INTERFACE = {**INTERFACE_0_4_0, **INTERFACE_0_5_0}
 KEYLESS_TOOLS = {"build_facts", "search_disclosures"}
 OFFICES = ["US", "EP", "CN", "JP", "KR", "AU", "PCT"]
+
+# The input schemas of 0.5.0 (tools/list of the published 0.5.0 wheel) without their title and description texts:
+# 0.6.0 changed text only, so every type, enum, default and required list stays as it was.
+STR, INT = {"type": "string"}, {"type": "integer"}
+OBJ = {"additionalProperties": True, "type": "object"}
+OFFICE = {"enum": OFFICES, "type": "string"}
+ANY_LIST = {"items": {}, "type": "array"}
+STR_LIST = {"items": STR, "type": "array"}
+SORT = {"items": {"additionalProperties": STR, "type": "object"}, "type": "array"}
+
+
+def opt(t):
+    return {"anyOf": [t, {"type": "null"}], "default": None}
+
+
+def obj(props, required=()):
+    return {"properties": props, **({"required": list(required)} if required else {}), "type": "object"}
+
+
+SCHEMAS_0_5_0 = {
+    "check_patent_status": obj({"patent_id": STR}, ["patent_id"]),
+    "search_patents": obj({"q": OBJ, "f": opt(STR_LIST), "s": opt(SORT), "size": {"default": 25, **INT}, "after": opt(ANY_LIST)},
+                          ["q"]),
+    "similar_patents": obj({"text": STR, "n": {"default": 20, **INT}}, ["text"]),
+    "get_claim_tree": obj({"patent_id": STR}, ["patent_id"]),
+    "get_patent_brief": obj({"patent_id": STR, "max_tokens": {"default": 2000, **INT}}, ["patent_id"]),
+    "get_patent_units": obj({"patent_id": STR, "types": opt({"items": {"enum": ["Component", "StatedProblem"], **STR},
+                                                             "type": "array"})}, ["patent_id"]),
+    "get_same_part_links": obj({"patent_id": STR, "size": {"default": 20, **INT}, "after": opt(ANY_LIST)}, ["patent_id"]),
+    "locate_text": obj({"patent_id": STR, "field": {"enum": ["claims", "brief_summary", "detail_description"], **STR},
+                        "sequence": INT, "start": INT, "end": INT}, ["patent_id", "field", "sequence", "start", "end"]),
+    "search_units": obj({"q": OBJ, "f": opt(STR_LIST), "s": opt(SORT), "size": {"default": 25, **INT}, "after": opt(ANY_LIST)},
+                        ["q"]),
+    "rep_required": obj({"office": OFFICE, "act": opt(STR)}, ["office"]),
+    "fee_schedule": obj({"office": OFFICE, "as_of": opt(STR)}, ["office"]),
+    "route_windows": obj({"office": OFFICE}, ["office"]),
+    "pph_routes": obj({"from_office": OFFICE, "to_office": OFFICE}, ["from_office", "to_office"]),
+    "ai_use_statement_required": obj({"office": OFFICE}, ["office"]),
+    "grace_period": obj({"office": OFFICE}, ["office"]),
+    "rules_changelog": obj({"since": opt(STR)}),
+    "rules_index": obj({}),
+    "build_facts": obj({}),
+    "search_disclosures": obj({"q": STR}, ["q"]),
+}
 # The project's wording rules for every word an agent or a reader is given: none of these words (whole words, any case,
 # with their endings), no dashes of the em or en kind, plain ASCII.
 BANNED = re.compile(
@@ -59,7 +105,7 @@ VERBS = ("Get", "Search", "Rank", "List", "Describe")
 
 
 def tools():
-    return {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    return {t.name: t for t in asyncio.run(SERVER.list_tools())}
 
 
 def wording_problems(text):
@@ -71,7 +117,27 @@ def wording_problems(text):
     return out
 
 
-# ------------------------------------------------------------------ names, arguments, descriptions, annotations
+def text_free(schema):
+    """A JSON schema without its title and description texts, and without "additionalProperties": true, the JSON Schema
+    default (newer pydantic writes it for dict[str, Any]; pydantic 2.7, the declared floor, leaves it out)."""
+    if isinstance(schema, dict):
+        return {k: text_free(v) for k, v in schema.items()
+                if not (k in ("title", "description") and isinstance(v, str))
+                and not (k == "additionalProperties" and v is True)}
+    if isinstance(schema, list):
+        return [text_free(x) for x in schema]
+    return schema
+
+
+def titles_in(schema):
+    if isinstance(schema, dict):
+        return (1 if isinstance(schema.get("title"), str) else 0) + sum(titles_in(v) for v in schema.values())
+    if isinstance(schema, list):
+        return sum(titles_in(v) for v in schema)
+    return 0
+
+
+# ------------------------------------------------------------------ names, arguments, schemas, descriptions, annotations
 
 def test_the_tool_and_argument_names_are_those_of_0_4_0_and_the_s1d_tools():
     listed = tools()
@@ -84,16 +150,36 @@ def test_the_tool_and_argument_names_are_those_of_0_4_0_and_the_s1d_tools():
         assert {k: v["default"] for k, v in props.items() if "default" in v} == defaults, name
 
 
-def test_every_tool_has_a_description_that_starts_with_a_verb_and_names_its_behavior():
+def test_the_input_schemas_are_those_of_0_5_0_apart_from_text():
+    listed = tools()
+    for name, want in SCHEMAS_0_5_0.items():
+        assert text_free(listed[name].inputSchema) == text_free(want), name
+
+
+def test_the_schemas_carry_no_generated_titles():
+    for name, t in tools().items():
+        assert titles_in(t.inputSchema) == 0, name
+        assert titles_in(t.outputSchema or {}) == 0, name
+        if t.outputSchema is not None:   # mcp versions that list an output schema list the 0.5.0 one
+            assert text_free(t.outputSchema) == {"type": "object"}, name
+
+
+def test_every_tool_has_a_description_that_starts_with_a_verb_and_ends_with_its_key_note():
     for name, t in tools().items():
         d = t.description or ""
         assert d.strip() and "\n" not in d, name
         assert d.split()[0] in VERBS, (name, d.split()[0])
-        assert "Read only." in d, name
-        if name in KEYLESS_TOOLS:
-            assert "Sends no API key" in d, name
-        else:
-            assert "Needs PATENTREF_API_KEY" in d and "1,000 a month" in d and "429" in d, name
+        assert d == f"{server.summary(getattr(server, name))} {server.KEYLESS if name in KEYLESS_TOOLS else server.KEYED}", name
+
+
+def test_the_instructions_say_once_how_the_tools_behave():
+    text = server.INSTRUCTIONS
+    for words in ("Every tool is read only.", "PATENTREF_API_KEY", "1,000 a month and 45 a minute", "answers 400 and 404 count",
+                  "403 and 429 do not", "build_facts and search_disclosures send no key", "429 over the allowance", "no retry",
+                  "cite them"):
+        assert words in text, words
+    for name, t in tools().items():
+        assert "1,000 a month" not in t.description and "no retry" not in t.description, name
 
 
 def test_every_description_names_a_sibling_to_use_instead():
@@ -101,6 +187,15 @@ def test_every_description_names_a_sibling_to_use_instead():
     for name, t in tools().items():
         others = {n for n in names - {name} if re.search(rf"\b{n}\b", t.description)}
         assert others, name
+
+
+def test_search_patents_shows_field_names_and_the_part_links_and_similar_patents_name_each_other():
+    listed = tools()
+    props = listed["search_patents"].inputSchema["properties"]
+    assert '{"_text_any": {"patent_title": "laser"}}' in props["q"]["description"]
+    assert '["patent_id", "patent_title", "patent_date"]' in props["f"]["description"]
+    assert re.search(r"\bsimilar_patents\b", listed["get_same_part_links"].description)
+    assert re.search(r"\bget_same_part_links\b", listed["similar_patents"].description)
 
 
 def test_every_argument_has_a_description_and_the_office_codes_are_listed():
@@ -163,8 +258,8 @@ def no_key(monkeypatch):
 
 
 def call(name, args):
-    """A tool call as an MCP host makes it: the arguments go through the input schema first."""
-    return asyncio.run(server.mcp.call_tool(name, args))
+    """A tool call as an MCP host makes it: the arguments go through the input schema before the tool runs."""
+    return asyncio.run(SERVER.call_tool(name, args))
 
 
 REQUESTS = {
@@ -354,8 +449,9 @@ def test_the_version_is_the_same_everywhere():
     assert sj["version"] == version and [p["version"] for p in sj["packages"]] == [version]
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert re.search(r"^## ([0-9.]+) \(\d{4}-\d{2}-\d{2}\)$", changelog, re.M).group(1) == version
-    init = server.mcp._mcp_server.create_initialization_options()
-    assert init.server_name == "patentref" and init.server_version == version
+    for srv in (SERVER, server.build_server("plan")):
+        init = srv._mcp_server.create_initialization_options()
+        assert init.server_name == "patentref" and init.server_version == version
 
 
 def test_the_registry_entry_lists_the_package_over_stdio():
@@ -367,6 +463,9 @@ def test_the_registry_entry_lists_the_package_over_stdio():
     assert pkg["registryType"] == "pypi" and pkg["identifier"] == "patentref-mcp" and pkg["transport"] == {"type": "stdio"}
     env = {e["name"]: e for e in pkg["environmentVariables"]}
     assert env["PATENTREF_API_KEY"]["isRequired"] is True and env["PATENTREF_API_KEY"]["isSecret"] is True
+    assert env["PATENTREF_MCP_MODE"]["isRequired"] is False and "plan" in env["PATENTREF_MCP_MODE"]["description"]
+    for e in env.values():
+        assert not wording_problems(e["description"]), e["name"]
 
 
 def test_the_readme_lists_every_tool_as_the_server_describes_it():
@@ -375,7 +474,7 @@ def test_the_readme_lists_every_tool_as_the_server_describes_it():
     assert "https://glama.ai/mcp/servers/patentref/patentref-mcp/badges/score.svg" in readme
     lines = [ln for ln in readme.splitlines() if ln.startswith("- **")]
     listed = {re.match(r"- \*\*(\w+)\*\*: ", ln).group(1): ln for ln in lines}
-    assert set(listed) == set(INTERFACE) and len(lines) == 19
+    assert set(listed) == set(INTERFACE) | {"search_api", "run_plan"} and len(lines) == 21
     for name, ln in listed.items():
         assert ln == f"- **{name}**: {server.summary(getattr(server, name))}", name
 
@@ -386,7 +485,8 @@ def test_the_readme_says_where_the_server_runs():
     assert "over stdio, the default" in readme and "patentref-mcp --http" in readme
     assert "There is no hosted MCP endpoint for this server" in readme
     for cmd in ("pip install patentref-mcp", "patentref-mcp                       # stdio",
-                "patentref-mcp --http --port 8787    # streamable HTTP at http://127.0.0.1:8787/mcp"):
+                "patentref-mcp --http --port 8787    # streamable HTTP at http://127.0.0.1:8787/mcp",
+                "PATENTREF_MCP_MODE=plan"):
         assert cmd in readme
 
 
@@ -397,7 +497,8 @@ def test_the_readme_and_the_changelog_use_no_barred_word(name):
 
 
 def test_the_package_imports_only_the_standard_library_the_mcp_sdk_httpx_and_pydantic():
-    allowed = {"argparse", "asyncio", "json", "logging", "os", "sys", "typing", "httpx", "mcp", "pydantic", "__future__"}
+    allowed = {"argparse", "asyncio", "json", "logging", "os", "sys", "typing", "httpx", "mcp", "pydantic", "__future__",
+               "fnmatch", "gzip", "hashlib", "importlib", "math", "pathlib", "re", "tempfile", "time", "urllib"}
     for p in sorted((ROOT / "patentref_mcp").glob("*.py")):
         names = set()
         for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
