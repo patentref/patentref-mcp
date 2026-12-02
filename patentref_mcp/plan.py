@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+import pydantic_core
 
 MAX_STEPS = 20            # steps in one plan
 MAX_PAGES = 5             # pages one step follows at most
@@ -36,6 +37,7 @@ MAX_RESULT = 40_000       # characters of one run_plan answer, as compact JSON
 MAX_URL = 8_000           # characters of one request's path and query
 MAX_REDIRECTS = 3         # redirects followed per request, on the API's host and to /api/v1/ paths only
 MAX_ERROR = 2_000         # characters of one step's error, as compact JSON; a longer one keeps its main fields
+MAX_SEARCH = 30_000       # characters of one search_api answer, as the indented JSON text an MCP client gets
 SPEC_TTL = 86_400         # seconds a fetched spec is used before it is checked again
 SPEC_RETRY = 600          # seconds before a fetch that did not work is tried again
 SPEC_MAX = 8_000_000      # bytes: a larger spec is not read
@@ -78,14 +80,47 @@ def _parse(raw: bytes) -> dict[str, Any]:
     return spec
 
 
+HEADER_VALUE = re.compile(r"[\x20-\x7e]{1,1024}")   # an ETag or Last-Modified sent back as it came: printable ASCII, one line
+
+
+def _clean_meta(meta: Any, now: float) -> dict[str, Any] | None:
+    """The cache's meta file as load uses it, or None when it is not an object. A damaged value never raises: a fetch
+    time that is not a finite number of seconds from 1970 up to a day ahead (NaN, 1e300, a whole number of hundreds of
+    digits, a text) counts as none (the spec is fetched again), and an ETag or Last-Modified that is not one line of
+    printable ASCII is not sent back."""
+    if not isinstance(meta, dict):
+        return None
+    out: dict[str, Any] = {k: meta.get(k) if isinstance(meta.get(k), str) else None for k in ("url", "sha256", "version")}
+    for k in ("etag", "last_modified"):
+        v = meta.get(k)
+        out[k] = v if isinstance(v, str) and HEADER_VALUE.fullmatch(v) else None
+    b, t = meta.get("bytes"), meta.get("fetched_at")
+    out["bytes"] = b if isinstance(b, int) and not isinstance(b, bool) and b >= 0 else None
+    try:   # a whole number is compared as it is: math.isfinite would turn one of 310 digits or more into a float and raise
+        ok = (isinstance(t, (int, float)) and not isinstance(t, bool) and (isinstance(t, int) or math.isfinite(t))
+              and 0 <= t <= now + 86_400)
+    except (ArithmeticError, ValueError, TypeError):
+        ok = False
+    out["fetched_at"] = t if ok else None
+    return out
+
+
+def _stamp(t: Any) -> str | None:
+    """A fetch time as UTC text, or None for none (or a time no clock can show)."""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else None
+    except (OverflowError, OSError, ValueError, TypeError):
+        return None
+
+
 def _read_cache(d: Path, url: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
-        meta = json.loads((d / "openapi.meta.json").read_text(encoding="utf-8"))
+        meta = _clean_meta(json.loads((d / "openapi.meta.json").read_text(encoding="utf-8")), time.time())
         raw = (d / "openapi.json").read_bytes()
-        if not isinstance(meta, dict) or meta.get("url") != url or hashlib.sha256(raw).hexdigest() != meta.get("sha256"):
+        if meta is None or meta.get("url") != url or hashlib.sha256(raw).hexdigest() != meta.get("sha256"):
             return None, None
         return meta, _parse(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, ArithmeticError, TypeError):   # a damaged file counts as no cache
         return None, None
 
 
@@ -177,11 +212,10 @@ async def load(base: str, timeout: float, user_agent: str) -> dict[str, Any]:
             source, ttl = "cache, not renewed", SPEC_RETRY
         else:
             (spec, meta), source, ttl = _snapshot(), "bundled snapshot", SPEC_RETRY
-    fetched = meta.get("fetched_at")
     _SPEC.update(
         index=build_index(spec), until=time.monotonic() + ttl,
         info={"version": str((spec.get("info") or {}).get("version", "")), "from": source,
-              "fetched": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(fetched)) if fetched else None})
+              "fetched": _stamp(meta.get("fetched_at"))})
     return _SPEC
 
 
@@ -323,7 +357,7 @@ def search(spec_info: dict[str, Any], text: str = "", path: str = "", tag: str =
         for op in ops:
             for t in op["tags"] or ["(none)"]:
                 tags[t] = tags.get(t, 0) + 1
-        return {"spec": info, "operations": len(ops), "tags": tags}
+        return _fit_tags({"spec": info, "operations": len(ops), "tags": tags})
     words = re.findall(r"[a-z0-9_]{2,}", text.lower())
     hits = []
     for op in ops:
@@ -346,10 +380,66 @@ def search(spec_info: dict[str, Any], text: str = "", path: str = "", tag: str =
     except (TypeError, ValueError, OverflowError):
         n = 5
     shown = [{k: v for k, v in h[3].items() if k != "_text"} for h in hits[:n]]
-    out: dict[str, Any] = {"spec": info, "total": len(hits), "matches": shown}
-    while len(shown) > 1 and len(json.dumps(out)) > 30_000:
-        shown.pop()
-    return out
+    return _fit_matches({"spec": info, "total": len(hits), "matches": shown})
+
+
+CUT = f"cut to {MAX_SEARCH:,} characters: add words, path: or tag: to the query"
+
+
+def _text_size(obj: Any) -> int:
+    """The characters of obj as the text an MCP client gets for a tool's answer (the MCP SDK's indented JSON)."""
+    return len(pydantic_core.to_json(obj, fallback=str, indent=2).decode())
+
+
+def _most(n: int, fits) -> int:
+    """The largest k in 0 to n for which fits(k) holds (fits(0) is taken to hold), in about log2(n) tries."""
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _bare(out: dict[str, Any]) -> dict[str, Any]:
+    """The last resort of an answer over the cap: where the spec came from (each text cut to 100 characters) and the cut."""
+    spec = {k: (_short(v, 100) if isinstance(v, str) else v) for k, v in (out.get("spec") or {}).items()}
+    keep = {k: out[k] for k in ("total", "operations") if k in out}
+    rest: dict[str, Any] = {"matches": []} if "matches" in out else {"tags": {}}
+    return {"spec": spec, **keep, **rest, "cut": CUT}
+
+
+def _fit_matches(out: dict[str, Any]) -> dict[str, Any]:
+    """At most MAX_SEARCH characters: the matches at the bottom are dropped before the others, then the parameters of
+    the one left, then all of them."""
+    if _text_size(out) <= MAX_SEARCH:
+        return out
+    shown = out["matches"]
+    if not shown:
+        return _bare(out)
+    k = max(1, _most(len(shown), lambda k: _text_size({**out, "matches": shown[:k], "cut": CUT}) <= MAX_SEARCH))
+    out = {**out, "matches": shown[:k], "cut": CUT}
+    if _text_size(out) <= MAX_SEARCH:
+        return out
+    m = dict(out["matches"][0])
+    params = list(m.get("params") or [])
+
+    def one(k):
+        return {**out, "matches": [{**m, "params": params[:k], "params_cut": len(params) - k}]}
+    out = one(_most(len(params), lambda k: _text_size(one(k)) <= MAX_SEARCH))
+    return out if _text_size(out) <= MAX_SEARCH else _bare(out)
+
+
+def _fit_tags(out: dict[str, Any]) -> dict[str, Any]:
+    """At most MAX_SEARCH characters: the tags with the fewest operations are dropped before the others."""
+    if _text_size(out) <= MAX_SEARCH:
+        return out
+    tags = sorted(out["tags"].items(), key=lambda kv: (-kv[1], kv[0]))
+    k = _most(len(tags), lambda k: _text_size({**out, "tags": dict(tags[:k]), "cut": CUT}) <= MAX_SEARCH)
+    out = {**out, "tags": dict(tags[:k]), "cut": CUT}
+    return out if _text_size(out) <= MAX_SEARCH else _bare(out)
 
 
 def search_query(spec_info: dict[str, Any], query: str = "", limit: int = 5) -> dict[str, Any]:

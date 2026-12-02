@@ -76,15 +76,15 @@ Check an install: `python -m patentref_mcp.smoke 10000364` starts the server ove
 
 - **search_disclosures**: Search the public records of the PatentRef registry (dated technical disclosures) whose title or abstract match q, newest to oldest, up to 20; each carries its permalink (https://patentref.io/r/ and the record's id), server_time, bundle_hash and proof_status, with the submitter's text inside user_content as entered. A record shows what was published and when, not a patent or an opinion. To find patents use search_patents or similar_patents.
 
-Every tool is read only and carries the MCP annotations readOnlyHint, idempotentHint and openWorldHint. Each description ends with whether the tool needs `PATENTREF_API_KEY`; the server's instructions say once what a key allows and how errors come back. An error from the API comes back as the tool's error text: the HTTP status and the API's `X-Status-Reason`. The server does not retry.
+Every tool is read only and carries the MCP annotations readOnlyHint, idempotentHint and openWorldHint. Each description ends with whether the tool needs `PATENTREF_API_KEY`; the server's instructions say once what a key allows and how errors come back. An error from the API comes back as the tool's error text: the HTTP status and the API's `X-Status-Reason`. The server does not retry. The key goes only in the `X-Api-Key` header: a call whose arguments hold the key, in any letter case, is not sent, and an error or answer that names the key has it replaced by `[API key]`.
 
 ## Plan mode
 
 With `PATENTREF_MCP_MODE=plan` the server lists two tools in place of the 19. An agent looks up the operations it needs with search_api, then sends the requests with run_plan, several in one call:
 
-- **search_api**: Search the PatentRef OpenAPI spec and get compact matches (method, path, summary, typed parameters, response shape) to use with run_plan. query: words plus path:<part or glob>, tag:<name>, method:<GET|POST|any> (default GET); an empty query lists the tags. Reads a cached copy, renewed daily; needs no API key.
+- **search_api**: Search the PatentRef OpenAPI spec and get compact matches (method, path, summary, typed parameters, response shape) to use with run_plan. query: words plus path:<part or glob>, tag:<name>, method:<GET|POST|any> (default GET); an empty query lists the tags. An answer stops at 30,000 characters. Reads a cached copy, renewed daily; needs no API key.
 
-- **run_plan**: Run up to 20 GET requests to PatentRef paths under /api/v1/ found with search_api, in order; each step returns its status, items cut to fields, the next cursor or the API's error. Needs PATENTREF_API_KEY; each HTTP request, pages included, counts against the key's limits; a 403 or 429 stops the plan. Calls only the API's host; runs no code.
+- **run_plan**: Run up to 20 GET requests to PatentRef paths under /api/v1/ found with search_api, in order; each step returns its status, items cut to fields, the next cursor or the API's error. Needs PATENTREF_API_KEY; each HTTP request, pages included, counts against the key's limits; a 403 or 429 stops the plan, as do 40,000 characters of answer and 120 seconds. Calls only the API's host; runs no code.
 
 A search_api query is words plus, as needed, `path:` (part of a path, or a glob such as `/api/v1/rules/*`), `tag:` (such as `structure` or `rules`) and `method:` (`GET` by default, `POST` or `any`). Each match gives the method, the path, the summary, each parameter with where it goes, its type and whether it is required, and a short shape of the JSON the API answers. The whole spec never goes to the agent.
 
@@ -110,21 +110,24 @@ What run_plan will and will not do:
 - A 403 or 429 stops the plan; the steps after it are skipped. Other errors come back in their step and the plan goes on. Nothing is retried.
 - It runs no code it is given.
 
-search_api reads a copy of https://patentref.io/openapi.json (no key needed) that it keeps in your user cache folder and renews after a day, with the ETag when the server sends one. If neither the cache nor the API can be read, it uses the copy of the spec bundled in the package (API version 1.26.0). A spec over 8,000,000 bytes is not read.
+search_api reads a copy of https://patentref.io/openapi.json (no key needed) that it keeps in your user cache folder and renews after a day, with the ETag when the server sends one. If neither the cache nor the API can be read, it uses the copy of the spec bundled in the package (API version 1.26.0). A spec over 8,000,000 bytes is not read. A cache file it cannot read, or one with a damaged fetch time (NaN, 1e300, a whole number of hundreds of digits, a text), ETag or Last-Modified, is fetched again. An answer of search_api stops at 30,000 characters, counted as the text an MCP client gets: the matches at the bottom are dropped before the others, then the parameters of the last match left (`params_cut` says how many), and `cut` says that the answer was cut.
 
 ## Token counts
 
-What an MCP host sends a model for the tool list and the instructions, measured on 2026-11-28 with tiktoken 0.14.0:
+What an MCP host sends a model for the tool list and the instructions, measured with tiktoken 0.14.0 on 2026-12-01 (0.5.0 and 0.6.0 on 2026-11-28):
 
 | | cl100k_base | o200k_base |
 |---|---|---|
 | 0.5.0, 19 tools: tools/list | 7,129 | 7,254 |
 | 0.5.0: instructions | 423 | 422 |
-| 0.6.0, 19 tools: tools/list | 4,756 | 4,888 |
-| 0.6.0: instructions | 199 | 198 |
+| 0.6.0 and 0.6.1, 19 tools: tools/list | 4,756 | 4,888 |
+| 0.6.0 and 0.6.1: instructions | 199 | 198 |
 | 0.6.0 plan mode: tools/list | 412 | 428 |
-| 0.6.0 plan mode: instructions | 187 | 186 |
-| plan mode: the two tools' names, descriptions and input schemas | 320 | 329 |
+| 0.6.1 plan mode: tools/list | 436 | 452 |
+| 0.6.0 and 0.6.1 plan mode: instructions | 187 | 186 |
+| 0.6.1 plan mode: the two tools' names, descriptions and input schemas | 344 | 353 |
+
+Per session (tools/list plus instructions, cl100k_base), 0.6.1 costs 4,955 tokens in the default mode and 623 in plan mode (5,086 and 638 in o200k_base); 0.6.0's plan mode cost 599, and 0.5.0 cost 7,552.
 
 Method: start the server over stdio with no key, as an MCP client does (MCP Python SDK 1.30.0), initialize, list the tools; dump each tool with `model_dump(mode="json", exclude_none=True)`; count `json.dumps({"tools": [...]}, separators=(",", ":"), ensure_ascii=False)` and the instructions string with `len(tiktoken.get_encoding(name).encode(text))`. Other models count tokens with other tokenizers, so read the numbers as a comparison.
 

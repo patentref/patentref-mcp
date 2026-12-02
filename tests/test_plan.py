@@ -832,3 +832,131 @@ def test_search_api_answers_any_argument_without_an_error_that_quotes_it(api, ar
     api.routes["/openapi.json"] = spec_answer()
     result = tool_call("search_api", args)
     assert KEY not in str(result) and len(api.seen) == 1
+
+
+# ------------------------------------------------------------------ 0.6.1: search_api's size cap and a damaged cache meta file
+
+def client_text(result):
+    """The text content of a call_tool result (a list of content blocks, or with a structured part beside it)."""
+    blocks = result[0] if isinstance(result, tuple) else result
+    return "".join(b.text for b in blocks if getattr(b, "type", "") == "text")
+
+
+def big_spec(ops=40, params=12, tags=1, name_len=40, version="9.9.9"):
+    paths = {}
+    for i in range(ops):
+        paths[f"/api/v1/thing{i:04d}/" + "x" * name_len + "/"] = {"get": {
+            "operationId": f"Thing{i}", "summary": f"List: patents of kind {i} " + "word " * 30,
+            "tags": [f"tag{(i % tags):05d}" + "t" * 40 for _ in range(1)],
+            "parameters": [{"name": f"param_{j:05d}", "in": "query", "description": "A parameter. " * 20,
+                            "schema": {"type": "string"}} for j in range(params)],
+            "responses": {"200": {"description": "Rows", "content": {"application/json": {"schema": {
+                "type": "object", "properties": {f"field_{k}": {"type": "string"} for k in range(40)}}}}}}}}
+    return {"openapi": "3.1.0", "info": {"title": "big", "version": version}, "paths": paths}
+
+
+def index_of(spec):
+    return {"index": plan.build_index(spec), "info": {"version": str(spec["info"]["version"]), "from": "test", "fetched": None}}
+
+
+def test_an_answer_is_cut_to_the_cap_as_the_client_gets_it():
+    idx = index_of(big_spec())
+    out = plan.search(idx, text="patents", limit=20)
+    assert plan._text_size(out) <= plan.MAX_SEARCH
+    assert out["total"] == 40 and 1 <= len(out["matches"]) < 20 and out["cut"] == plan.CUT
+    small = plan.search(idx, text="patents", limit=2)
+    assert "cut" not in small and len(small["matches"]) == 2        # under the cap: the answer of 0.6.0, as it was
+
+
+def test_one_operation_with_thousands_of_parameters_is_cut_to_the_cap():
+    idx = index_of(big_spec(ops=1, params=2000))
+    out = plan.search(idx, text="patents", limit=20)
+    (m,) = out["matches"]
+    assert plan._text_size(out) <= plan.MAX_SEARCH and 0 < len(m["params"]) < 2000
+    assert m["params_cut"] == 2000 - len(m["params"]) and out["cut"] == plan.CUT
+    top = plan.build_index(big_spec(ops=1, params=2000))[0]["params"]
+    assert m["params"] == top[:len(m["params"])]   # the top ones, in order
+
+
+def test_a_tag_list_over_the_cap_keeps_the_tags_of_most_operations():
+    spec = big_spec(ops=3000, params=0, tags=3000)
+    spec["paths"]["/api/v1/thing0000/" + "x" * 40 + "/"]["get"]["tags"] = ["popular"]
+    spec["paths"]["/api/v1/thing0001/" + "x" * 40 + "/"]["get"]["tags"] = ["popular"]
+    out = plan.search(index_of(spec))
+    assert plan._text_size(out) <= plan.MAX_SEARCH and out["operations"] == 3000 and out["cut"] == plan.CUT
+    assert next(iter(out["tags"])) == "popular" and out["tags"]["popular"] == 2 and len(out["tags"]) < 2999
+
+
+def test_an_answer_that_cannot_be_cut_to_the_cap_says_where_the_spec_came_from():
+    idx = index_of(big_spec(ops=1, params=1, version="v" * 50_000))
+    out = plan.search(idx, text="patents")
+    assert plan._text_size(out) <= plan.MAX_SEARCH and out["matches"] == [] and out["total"] == 1 and out["cut"] == plan.CUT
+    assert len(out["spec"]["version"]) <= 104
+    tags = plan.search(idx)
+    assert plan._text_size(tags) <= plan.MAX_SEARCH and tags["tags"] == {} and tags["cut"] == plan.CUT
+
+
+def test_the_tool_answer_text_stays_under_the_cap(api, monkeypatch):
+    big = json.dumps(big_spec()).encode("utf-8")
+    api.routes["/openapi.json"] = lambda request: httpx.Response(200, content=big, headers={"content-type": "application/json"})
+    text = client_text(asyncio.run(PLAN.call_tool("search_api", {"query": "patents", "limit": 20})))
+    assert len(text) <= plan.MAX_SEARCH and '"cut"' in text and len(json.loads(text)["matches"]) >= 1
+
+
+def test_the_descriptions_and_the_readme_name_the_same_limits():
+    listed = {t.name: t for t in asyncio.run(PLAN.list_tools())}
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    search_d, run_d, secs = listed["search_api"].description, listed["run_plan"].description, int(plan.PLAN_SECONDS)
+    assert f"{plan.MAX_SEARCH:,} characters" in search_d and f"stops at {plan.MAX_SEARCH:,} characters" in readme
+    assert f"{plan.MAX_RESULT:,} characters" in run_d and f"{secs} seconds" in run_d
+    assert f"when its answer reaches {plan.MAX_RESULT:,} characters" in readme and f"stops after {secs} seconds" in readme
+    assert f"{plan.MAX_RESULT:,} characters" in server.PLAN_INSTRUCTIONS
+
+
+def cached(api, tmp_path):
+    api.routes["/openapi.json"] = spec_answer(etag='"v1"')
+    search("x")
+    plan._SPEC.update(until=0.0)
+    return tmp_path / "cache" / "openapi.meta.json"
+
+
+@pytest.mark.parametrize("change", [
+    {"fetched_at": float("nan")}, {"fetched_at": float("inf")}, {"fetched_at": 1e300}, {"fetched_at": -1e300},
+    {"fetched_at": "2026-11-28"}, {"fetched_at": True}, {"fetched_at": [1]}, {"fetched_at": None},
+    {"etag": 5}, {"etag": "a\nb"}, {"etag": "été"}, {"last_modified": {"x": 1}}, {"bytes": "many"},
+    {"url": 5}, {"sha256": None}, "not an object", [1, 2], "NaN",
+    {"fetched_at": 10 ** 400}, {"fetched_at": -(10 ** 400)}, {"bytes": 10 ** 400},   # 400 digits (the 0.6.1 audit's M2)
+    "huge",                                                                          # 5,000 digits, written as text
+])
+@pytest.mark.parametrize("api_answers", [True, False])
+def test_a_damaged_cache_meta_file_never_raises(api, tmp_path, change, api_answers):
+    meta_path = cached(api, tmp_path)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if isinstance(change, dict):
+        meta.update(change)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")   # json writes NaN, Infinity and 1e+300 as Python reads them
+    elif change == "huge":
+        text = json.dumps(meta)
+        meta_path.write_text(re.sub(r'"fetched_at": [^,}]+', '"fetched_at": ' + "9" * 5000, text), encoding="utf-8")
+    else:
+        meta_path.write_text(change if change == "NaN" else json.dumps(change), encoding="utf-8")
+    api.routes["/openapi.json"] = spec_answer(etag='"v2"') if api_answers else httpx.Response(503)
+    out = search("fee schedule")
+    assert out["matches"][0]["path"] == "/api/v1/rules/fee_schedule/"
+    assert out["spec"]["from"] in ("api", "cache", "cache, not renewed", "bundled snapshot")
+    assert all(isinstance(v, str) and "\n" not in v for r in api.seen for k, v in r.headers.items())
+    if api_answers and out["spec"]["from"] == "api":
+        assert json.loads(meta_path.read_text(encoding="utf-8"))["etag"] == '"v2"'   # the cache written again, whole
+
+
+def test_a_good_cache_meta_file_is_read_as_it_was(api, tmp_path):
+    meta_path = cached(api, tmp_path)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert plan._clean_meta(meta, time.time()) == {k: meta[k] for k in ("url", "sha256", "version", "etag", "last_modified",
+                                                                         "bytes", "fetched_at")}
+    out = search("units")
+    assert out["spec"]["from"] == "cache" and out["spec"]["fetched"] == plan._stamp(meta["fetched_at"])
+    assert [plan._stamp(t) for t in (float("nan"), 1e300, "x", 0, 10 ** 400)] == [None, None, None, None, None]
+    for t in (10 ** 400, -(10 ** 400), 10 ** 20, float("nan"), float("-inf"), True, "1"):
+        assert plan._clean_meta({**meta, "fetched_at": t}, time.time())["fetched_at"] is None, t
+    assert plan._clean_meta({**meta, "fetched_at": 1_700_000_000}, time.time())["fetched_at"] == 1_700_000_000

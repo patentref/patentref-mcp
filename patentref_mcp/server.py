@@ -14,6 +14,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 from typing import Annotated, Any, Literal, get_args
 
@@ -26,7 +27,7 @@ from . import __version__, plan
 
 BASE = os.environ.get("PATENTREF_BASE", "https://patentref.io").rstrip("/")
 TIMEOUT = float(os.environ.get("PATENTREF_TIMEOUT", "30"))
-USER_AGENT = "patentref-mcp/0.6.0"
+USER_AGENT = "patentref-mcp/0.6.1"
 MODES = ("tools", "plan")
 
 # What every tool shares, said once; what one tool does is in its own description.
@@ -94,10 +95,39 @@ def _key():
     return os.environ.get("PATENTREF_API_KEY", "").strip()
 
 
+def _carries(obj: Any, key: str) -> bool:
+    """Whether the key, in any letter case, stands in a text, a name or a number anywhere in obj. A loop, not recursion."""
+    k, stack = key.lower(), [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if k in node.lower():
+                return True
+        elif isinstance(node, dict):
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            stack.extend(node)
+        elif isinstance(node, (int, float)) and k in str(node).lower():
+            return True
+    return False
+
+
+def _no_key(text: str, key: str) -> str:
+    """text with the key, in any letter case, replaced by [API key]."""
+    return re.sub(re.escape(key), "[API key]", text, flags=re.I) if key else text
+
+
 def _call(path: str, params: dict[str, Any] | None = None, keyed: bool = True) -> dict[str, Any]:
+    """GET one API path. The key goes only in the X-Api-Key header: a request whose path or query holds it (in any letter
+    case, as when a tool argument is the key) is not sent, and an error or answer that names it has it replaced by
+    [API key], as run_plan does."""
+    key = _key()
+    if key and (_carries(path, key) or _carries(params, key)):
+        raise ApiError("a tool argument holds the API key; the key goes only in the X-Api-Key header, never in a URL, "
+                       "so the request was not sent")
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if keyed:
-        key = _key()
         if not key:
             raise ApiError("PATENTREF_API_KEY is not set; get a Free key at https://patentref.io/api/v1/meta/signup/")
         headers["X-Api-Key"] = key
@@ -121,11 +151,12 @@ def _call(path: str, params: dict[str, Any] | None = None, keyed: bool = True) -
                 text += ": " + json.dumps(r.json())[:300]
             except ValueError:
                 pass
-        raise ApiError(text)
+        raise ApiError(_no_key(text, key))
     try:
-        return r.json()
+        body = r.json()
     except ValueError:
         raise ApiError("the API answered with a non-JSON body") from None
+    return plan._scrub(body, key)
 
 
 def _pid(patent_id: str) -> str:
@@ -407,7 +438,7 @@ async def search_api(
 ) -> dict[str, Any]:
     """Search the PatentRef OpenAPI spec and get compact matches (method, path, summary, typed parameters, response shape)
     to use with run_plan. query: words plus path:<part or glob>, tag:<name>, method:<GET|POST|any> (default GET); an empty
-    query lists the tags. Reads a cached copy, renewed daily; needs no API key."""
+    query lists the tags. An answer stops at 30,000 characters. Reads a cached copy, renewed daily; needs no API key."""
     try:
         spec = await plan.load(BASE, TIMEOUT, USER_AGENT)
     except plan.PlanError as e:
@@ -433,7 +464,8 @@ RUN_PLAN_INPUT = {
 async def run_plan(steps: object = None) -> dict[str, Any]:   # object, not Any: MCP SDK 1.10 runs issubclass on it
     """Run up to 20 GET requests to PatentRef paths under /api/v1/ found with search_api, in order; each step returns its
     status, items cut to fields, the next cursor or the API's error. Needs PATENTREF_API_KEY; each HTTP request, pages
-    included, counts against the key's limits; a 403 or 429 stops the plan. Calls only the API's host; runs no code."""
+    included, counts against the key's limits; a 403 or 429 stops the plan, as do 40,000 characters of answer and 120
+    seconds. Calls only the API's host; runs no code."""
     try:
         return await plan.run(steps, BASE, _key(), TIMEOUT, USER_AGENT)
     except plan.PlanError as e:

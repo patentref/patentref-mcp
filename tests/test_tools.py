@@ -498,6 +498,7 @@ def test_the_readme_and_the_changelog_use_no_barred_word(name):
 
 def test_the_package_imports_only_the_standard_library_the_mcp_sdk_httpx_and_pydantic():
     allowed = {"argparse", "asyncio", "json", "logging", "os", "sys", "typing", "httpx", "mcp", "pydantic", "__future__",
+               "pydantic_core",   # 0.6.1: pydantic's own core, to measure search_api's answer as the MCP SDK writes it
                "fnmatch", "gzip", "hashlib", "importlib", "math", "pathlib", "re", "tempfile", "time", "urllib"}
     for p in sorted((ROOT / "patentref_mcp").glob("*.py")):
         names = set()
@@ -507,3 +508,57 @@ def test_the_package_imports_only_the_standard_library_the_mcp_sdk_httpx_and_pyd
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 names.add(node.module.split(".")[0])
         assert names <= allowed, (p.name, sorted(names - allowed))
+
+
+# ------------------------------------------------------------------ 0.6.1: the key never in a URL or an error
+
+KEY = "test-key-not-real"
+
+
+@pytest.mark.parametrize("name, args", [
+    ("get_claim_tree", {"patent_id": KEY}),                                          # the key as the patent number
+    ("check_patent_status", {"patent_id": "US" + KEY.upper()}),                      # upper case, as _pid sends it
+    ("get_patent_brief", {"patent_id": f"10034028/{KEY}"}),
+    ("search_patents", {"q": {"_text_any": {"patent_title": KEY}}}),                 # in a query value
+    ("search_patents", {"q": {"_eq": {"patent_id": "10034028"}}, "f": [KEY.title()]}),
+    ("search_units", {"q": {KEY: "x"}}),                                             # as a name
+    ("similar_patents", {"text": f"a belt and {KEY} and a buckle"}),
+    ("search_disclosures", {"q": KEY}),                                              # a keyless tool too
+    ("locate_text", {"patent_id": KEY, "field": "claims", "sequence": 1, "start": 0, "end": 10}),
+])
+def test_a_tool_argument_that_holds_the_key_sends_nothing(calls, name, args):
+    seen, _ = calls
+    with pytest.raises(ToolError) as e:
+        call(name, args)
+    text = str(e.value)
+    assert "holds the API key" in text and "X-Api-Key header" in text and KEY.lower() not in text.lower()
+    assert seen == []
+
+
+def test_an_error_or_answer_that_names_the_key_has_it_replaced(calls):
+    seen, answers = calls
+    answers.append(FakeResponse(404, {"error": True}, {"X-Status-Reason-Code": "NOT_FOUND",
+                                                        "X-Status-Reason": f"no key {KEY.upper()} here"}))
+    with pytest.raises(ToolError) as e:
+        call("get_claim_tree", {"patent_id": "10034028"})
+    assert "no key [API key] here" in str(e.value) and KEY.lower() not in str(e.value).lower()
+    answers.append(FakeResponse(400, {"detail": f"bad {KEY}", KEY: 1}))
+    with pytest.raises(ToolError) as e:
+        call("get_claim_tree", {"patent_id": "10034028"})
+    assert KEY not in str(e.value) and "[API key]" in str(e.value)
+    answers.append(FakeResponse(200, {"patent_id": "10034028", "note": f"echo {KEY}", "rows": [{KEY: KEY}]}))
+    out = server.get_claim_tree("10034028")
+    assert out == {"patent_id": "10034028", "note": "echo [API key]", "rows": [{"[API key]": "[API key]"}]}
+    assert seen[-1]["headers"]["X-Api-Key"] == KEY and len(seen) == 3
+
+
+def test_a_key_that_is_not_set_guards_nothing_and_keyless_tools_still_run(monkeypatch, no_key):
+    seen = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        seen.append(url)
+        return FakeResponse(200, {"rows": []})
+
+    monkeypatch.setattr(server.httpx, "get", fake_get)
+    server.search_disclosures("test-key-not-real")
+    assert len(seen) == 1

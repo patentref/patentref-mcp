@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 (2026-12-01)
+
+- The 19 tools send the key only in the `X-Api-Key` header: a call whose arguments hold the key, in any letter case (for example a patent number that is the key), is not sent, and an API error or answer that names the key has it replaced by `[API key]`, as run_plan does since 0.6.0.
+- search_api's answer stops at 30,000 characters, counted as the text an MCP client gets (the MCP SDK's indented JSON). 0.6.0 counted compact JSON, so an answer could reach about 32,000 characters, and one operation with thousands of parameters was never cut. The matches at the bottom are dropped before the others, then the parameters of the last match left (`params_cut` says how many); `cut` says that the answer was cut. The tag list of an empty query is cut the same way.
+- A damaged cache meta file (a fetch time that is not a number of seconds, such as NaN, 1e300, a whole number of hundreds of digits or a text, or an ETag or Last-Modified that is not one line of text) no longer makes search_api fail: the spec is fetched again, and an ETag or Last-Modified that cannot be sent is left out.
+- run_plan's description names its limits, 40,000 characters of answer and 120 seconds, as the README does, and search_api's names its 30,000 characters. Counted with tiktoken (cl100k_base), the plan mode tool list went from 412 tokens to 436, so a plan mode session (tool list plus instructions) costs 623 tokens where 0.6.0 cost 599; the 19 tools and both sets of instructions are unchanged (4,756 and 199, 4,955 per session; 187 in plan mode).
+- No tool or argument was renamed or removed, and each tool sends the same request to the API as in 0.6.0.
+
 ## 0.6.0 (2026-11-28)
 
 - Plan mode, switched on by `PATENTREF_MCP_MODE=plan`: two tools in place of the 19. search_api finds operations in the PatentRef OpenAPI spec (https://patentref.io/openapi.json) and returns them compact: method, path, summary, each parameter with its type, and a short shape of the answer. run_plan sends up to 20 GET requests to `/api/v1/` paths, in order, with the key in the `X-Api-Key` header, and returns one compact result per step: its status, its rows cut to the fields asked for, the cursor of the next page, or the API's error as its problem details. A step can follow up to 5 pages (through `next_after`, or the values of the `s` sort fields of the last row) and cap its rows with `max_items`; run_plan's input schema gives the shape of a step. When rows are cut, `items_cut` says how many and `next` still gives a cursor where the list has one.
