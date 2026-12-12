@@ -8,9 +8,25 @@ patentref-mcp is an MCP server for the PatentRef API (https://patentref.io), a P
 
 ## How it runs
 
-The server runs on your own machine. Your MCP client starts it as a local process and talks to it over stdio, the default. Each tool call becomes one HTTPS request from your machine to the PatentRef API (https://patentref.io) with the key from your environment, and the tool returns the API's JSON as the API sent it. There is no hosted MCP endpoint for this server: you run it yourself.
+The server runs on your own machine. Your MCP client starts it as a local process and talks to it over stdio, the default. Each tool call becomes one HTTPS request from your machine to the PatentRef API (https://patentref.io) with the key from your environment, and the tool returns the API's JSON as the API sent it, with two additions from 0.7.0: `data_version` (the API's `X-Data-Version` header, when the body does not name it) and, on each patent in the answer, `record_url`, its record page (https://patentref.io/p/<patent_id>/), so that an answer can be cited.
+
+PatentRef also runs this server for everyone at https://patentref.io/mcp (see Hosted endpoint below): a client that connects by URL needs no install.
 
 `patentref-mcp --http` is for MCP clients that connect to a URL instead of starting a process. It serves the same tools as streamable HTTP from your machine, at http://127.0.0.1:8787/mcp by default (`--host` and `--port` change the address). The requests to the API still go out from your machine with your key, so anyone who can reach that address can use your key's allowance: keep the default 127.0.0.1 unless you mean other machines to reach it.
+
+## Hosted endpoint
+
+https://patentref.io/mcp serves the 19 tools over streamable HTTP, run by PatentRef from this package in hosted mode (`patentref-mcp --http --hosted`). Add it to an MCP client by URL. Send your PatentRef key in the `X-Api-Key` header, or as `Authorization: Bearer` followed by the key; each call is then one request of your key's allowance, as with the local server. The endpoint keeps no key of its own and logs none.
+
+Without a key, `check_patent_status`, `similar_patents` and `search_patents` (10 rows at most) answer a few times a day on a small keyless allowance, so an agent can try PatentRef before anyone signs up; `build_facts` and `search_disclosures` need no key; the other tools answer an error that says how to get a key. The allowance is counted per client address, and per MCP session for calls from the Claude and ChatGPT platforms, whose users share a few addresses; there is also a cap a day for each platform and one for everyone. A keyless answer says how many keyless answers are left today. The numbers are on https://patentref.io/agents/ and can change; past them, a free key gives 1,000 requests a month: https://patentref.io/api/v1/meta/signup/
+
+Claude Code:
+
+```
+claude mcp add --transport http patentref https://patentref.io/mcp --header "X-Api-Key: YOUR_KEY"
+```
+
+Other clients take the URL `https://patentref.io/mcp` and a request header `X-Api-Key: YOUR_KEY` (leave the header out for the keyless allowance).
 
 ## Run
 
@@ -34,7 +50,9 @@ Environment: `PATENTREF_API_KEY` (sent by every tool but `build_facts`, `search_
 
 A free key allows 1,000 requests a month and 45 a minute. Each call of a keyed tool is one request, and so is each HTTP request run_plan sends; answers 400 and 404 count too, 403 and 429 do not. `build_facts`, `search_disclosures` and `search_api` send no key.
 
-Check an install: `python -m patentref_mcp.smoke 10000364` starts the server over stdio, lists its tools, makes two tool calls and prints the transcript. `patentref-mcp --version` prints the version.
+Check an install: `python -m patentref_mcp.smoke 10000364` starts the server over stdio, lists its tools, makes two tool calls and prints the transcript; `python -m patentref_mcp.smoke 10000364 --http https://patentref.io/mcp` does the same against a URL (with no key: the keyless allowance). `patentref-mcp --version` prints the version.
+
+Hosted mode, as PatentRef runs it: `patentref-mcp --http --hosted --config /etc/patentref-mcp/hosted.json --host 172.17.0.1 --port 8790`. It answers each request with that request's own key and will not start while `PATENTREF_API_KEY` is set; the config file (JSON) holds the keyless allowance and is read again when it changes. The module text of `patentref_mcp/hosted.py` describes it.
 
 ## Tools
 
@@ -114,22 +132,25 @@ search_api reads a copy of https://patentref.io/openapi.json (no key needed) tha
 
 ## Token counts
 
-What an MCP host sends a model for the tool list and the instructions, measured with tiktoken 0.14.0 on 2026-12-01 (0.5.0 and 0.6.0 on 2026-11-28):
+What an MCP host sends a model for the tool list and the instructions, measured with tiktoken 0.14.0 on 2026-12-12 (0.6.1 on 2026-12-01, 0.5.0 and 0.6.0 on 2026-11-28):
 
 | | cl100k_base | o200k_base |
 |---|---|---|
 | 0.5.0, 19 tools: tools/list | 7,129 | 7,254 |
 | 0.5.0: instructions | 423 | 422 |
-| 0.6.0 and 0.6.1, 19 tools: tools/list | 4,756 | 4,888 |
+| 0.6.0, 0.6.1 and 0.7.0, 19 tools: tools/list | 4,756 | 4,888 |
 | 0.6.0 and 0.6.1: instructions | 199 | 198 |
+| 0.7.0: instructions | 212 | 211 |
+| 0.7.0 at https://patentref.io/mcp (hosted mode), 19 tools: tools/list | 4,882 | 5,014 |
+| 0.7.0 at https://patentref.io/mcp: instructions | 273 | 272 |
 | 0.6.0 plan mode: tools/list | 412 | 428 |
-| 0.6.1 plan mode: tools/list | 436 | 452 |
-| 0.6.0 and 0.6.1 plan mode: instructions | 187 | 186 |
+| 0.6.1 and 0.7.0 plan mode: tools/list | 436 | 452 |
+| 0.6.0, 0.6.1 and 0.7.0 plan mode: instructions | 187 | 186 |
 | 0.6.1 plan mode: the two tools' names, descriptions and input schemas | 344 | 353 |
 
-Per session (tools/list plus instructions, cl100k_base), 0.6.1 costs 4,955 tokens in the default mode and 623 in plan mode (5,086 and 638 in o200k_base); 0.6.0's plan mode cost 599, and 0.5.0 cost 7,552.
+Per session (tools/list plus instructions, cl100k_base), 0.7.0 costs 4,968 tokens in the default mode, 623 in plan mode and 5,155 at https://patentref.io/mcp (5,099, 638 and 5,286 in o200k_base); 0.6.1 cost 4,955 in the default mode, 0.6.0's plan mode 599, and 0.5.0 7,552.
 
-Method: start the server over stdio with no key, as an MCP client does (MCP Python SDK 1.30.0), initialize, list the tools; dump each tool with `model_dump(mode="json", exclude_none=True)`; count `json.dumps({"tools": [...]}, separators=(",", ":"), ensure_ascii=False)` and the instructions string with `len(tiktoken.get_encoding(name).encode(text))`. Other models count tokens with other tokenizers, so read the numbers as a comparison.
+Method: start the server over stdio with no key, as an MCP client does (MCP Python SDK 1.30.0), initialize, list the tools (hosted mode: the same list from a server built in hosted mode); dump each tool with `model_dump(mode="json", exclude_none=True)`; count `json.dumps({"tools": [...]}, separators=(",", ":"), ensure_ascii=False)` and the instructions string with `len(tiktoken.get_encoding(name).encode(text))`. Other models count tokens with other tokenizers, so read the numbers as a comparison.
 
 ## Code Mode clients
 

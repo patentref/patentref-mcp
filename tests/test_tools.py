@@ -383,7 +383,25 @@ def test_the_answer_is_the_api_json_unchanged(calls):
     body = {"error": False, "rows": [{"office": "EP", "citation_url": "https://example.org/x"}], "rules_version": "0.2.0"}
     answers.append(FakeResponse(200, body))
     out = server.route_windows("EP")
-    assert out == body
+    assert out == body   # no patent in it and no X-Data-Version header: nothing added
+
+
+def test_0_7_0_adds_data_version_and_a_record_url_on_each_patent(calls):
+    seen, answers = calls
+    body = {"patents": [{"patent_id": "10034028", "patent_title": "x"}, {"patent_id": "D872010"}, {"patent_id": "RE31177"},
+                        {"patent_id": "10000000", "record_url": "kept"}, {"patent_id": "not a number"}],
+            "units": [{"patent_id": "7861317", "locator": {"patent_id": "7861317", "field": "claims", "start": 0, "end": 5}}]}
+    answers.append(FakeResponse(200, body, {"X-Data-Version": "20261208.1"}))
+    got = server.search_patents(q={"patent_id": "10034028"}, f=["patent_title"])
+    assert json.loads(seen[0]["params"]["f"]) == ["patent_title", "patent_id"]   # each row names its patent
+    assert got["data_version"] == "20261208.1"
+    urls = [r.get("record_url") for r in got["patents"]]
+    assert urls == ["https://patentref.io/p/10034028/", "https://patentref.io/p/D872010/", "https://patentref.io/p/RE31177/",
+                    "kept", None]
+    assert got["units"][0]["record_url"] == "https://patentref.io/p/7861317/"
+    assert "record_url" not in got["units"][0]["locator"]   # a locator names a place in a text, not a patent
+    answers.append(FakeResponse(200, {"data_version": "20261124.1", "patent_id": "10034028"}, {"X-Data-Version": "20261208.1"}))
+    assert server.check_patent_status("10034028")["data_version"] == "20261124.1"   # the body's own version is kept
 
 
 # ------------------------------------------------------------------ errors
@@ -466,6 +484,11 @@ def test_the_registry_entry_lists_the_package_over_stdio():
     assert env["PATENTREF_MCP_MODE"]["isRequired"] is False and "plan" in env["PATENTREF_MCP_MODE"]["description"]
     for e in env.values():
         assert not wording_problems(e["description"]), e["name"]
+    (remote,) = sj["remotes"]   # 0.7.0: the hosted endpoint
+    assert remote["type"] == "streamable-http" and remote["url"] == "https://patentref.io/mcp"
+    (h,) = remote["headers"]
+    assert h["name"] == "X-Api-Key" and h["isRequired"] is False and h["isSecret"] is True
+    assert not wording_problems(h["description"])
 
 
 def test_the_readme_lists_every_tool_as_the_server_describes_it():
@@ -483,7 +506,8 @@ def test_the_readme_says_where_the_server_runs():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "The server runs on your own machine." in readme
     assert "over stdio, the default" in readme and "patentref-mcp --http" in readme
-    assert "There is no hosted MCP endpoint for this server" in readme
+    assert "There is no hosted MCP endpoint" not in readme   # 0.7.0: there is one
+    assert "## Hosted endpoint" in readme and "https://patentref.io/mcp" in readme and "X-Api-Key" in readme
     for cmd in ("pip install patentref-mcp", "patentref-mcp                       # stdio",
                 "patentref-mcp --http --port 8787    # streamable HTTP at http://127.0.0.1:8787/mcp",
                 "PATENTREF_MCP_MODE=plan"):
@@ -499,7 +523,10 @@ def test_the_readme_and_the_changelog_use_no_barred_word(name):
 def test_the_package_imports_only_the_standard_library_the_mcp_sdk_httpx_and_pydantic():
     allowed = {"argparse", "asyncio", "json", "logging", "os", "sys", "typing", "httpx", "mcp", "pydantic", "__future__",
                "pydantic_core",   # 0.6.1: pydantic's own core, to measure search_api's answer as the MCP SDK writes it
-               "fnmatch", "gzip", "hashlib", "importlib", "math", "pathlib", "re", "tempfile", "time", "urllib"}
+               "fnmatch", "gzip", "hashlib", "importlib", "math", "pathlib", "re", "tempfile", "time", "urllib",
+               # 0.7.0, hosted mode: the standard library's, and the MCP SDK's own dependencies (its server runs on them)
+               "contextvars", "dataclasses", "datetime", "functools", "inspect", "ipaddress", "sqlite3", "threading",
+               "anyio", "starlette", "uvicorn"}
     for p in sorted((ROOT / "patentref_mcp").glob("*.py")):
         names = set()
         for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
@@ -548,7 +575,8 @@ def test_an_error_or_answer_that_names_the_key_has_it_replaced(calls):
     assert KEY not in str(e.value) and "[API key]" in str(e.value)
     answers.append(FakeResponse(200, {"patent_id": "10034028", "note": f"echo {KEY}", "rows": [{KEY: KEY}]}))
     out = server.get_claim_tree("10034028")
-    assert out == {"patent_id": "10034028", "note": "echo [API key]", "rows": [{"[API key]": "[API key]"}]}
+    assert out == {"patent_id": "10034028", "note": "echo [API key]", "rows": [{"[API key]": "[API key]"}],
+                   "record_url": "https://patentref.io/p/10034028/"}
     assert seen[-1]["headers"]["X-Api-Key"] == KEY and len(seen) == 3
 
 

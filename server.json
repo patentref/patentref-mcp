@@ -3,7 +3,7 @@
   "name": "io.github.patentref/patentref-mcp",
   "title": "PatentRef",
   "description": "PatentsView-compatible US patent API: claim trees, patent briefs and search, grants 1976 to now.",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "websiteUrl": "https://patentref.io/docs/",
   "repository": {
     "url": "https://github.com/patentref/patentref-mcp",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "patentref-mcp",
-      "version": "0.6.1",
+      "version": "0.7.0",
       "transport": {
         "type": "stdio"
       },
@@ -35,6 +35,20 @@
           "description": "plan for two tools, search_api and run_plan, in place of the 19; unset for the 19 tools",
           "isRequired": false,
           "isSecret": false
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://patentref.io/mcp",
+      "headers": [
+        {
+          "name": "X-Api-Key",
+          "description": "Your PatentRef API key (a free key at https://patentref.io/api/v1/meta/signup/); without it, three tools answer a few times a day",
+          "isRequired": false,
+          "isSecret": true
         }
       ]
     }

@@ -1,16 +1,21 @@
 """PatentRef MCP server: the public API as tools. It runs on the user's own machine, over stdio (default) or
-streamable HTTP served from that machine.
+streamable HTTP served from that machine; PatentRef runs the same server for everyone at https://patentref.io/mcp
+(hosted mode, hosted.py).
 
   patentref-mcp                       stdio
   patentref-mcp --http --port 8787    streamable HTTP at http://127.0.0.1:8787/mcp, on this machine
+  patentref-mcp --http --hosted --config FILE    hosted mode: each request's own key, a small keyless allowance
 
 Env: PATENTREF_API_KEY (the X-Api-Key value; never logged), PATENTREF_BASE (default https://patentref.io),
 PATENTREF_TIMEOUT (seconds, default 30), PATENTREF_MCP_MODE (plan: the two tools search_api and run_plan in place of
 the 19 tools; see plan.py), PATENTREF_MCP_CACHE (the folder of plan mode's cached API spec). The server is a thin
 client: every tool returns the API's own JSON (run_plan cuts it to the rows and fields a step asks for) and states
-nothing of its own (PatentRef never-regress item 8).
+nothing of its own (PatentRef never-regress item 8) but two things the API gives too: from 0.7.0 each answer carries
+data_version (the API's X-Data-Version header, when the body does not name it) and each patent in it a record_url, its
+record page on patentref.io (https://patentref.io/p/<patent_id>/), so that an answer can be cited.
 """
 import argparse
+import functools
 import json
 import logging
 import os
@@ -23,19 +28,21 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BeforeValidator, Field
 
-from . import __version__, plan
+from . import __version__, hosted, plan
 
 BASE = os.environ.get("PATENTREF_BASE", "https://patentref.io").rstrip("/")
 TIMEOUT = float(os.environ.get("PATENTREF_TIMEOUT", "30"))
-USER_AGENT = "patentref-mcp/0.6.1"
+USER_AGENT = "patentref-mcp/0.7.0"
 MODES = ("tools", "plan")
+PID_SHAPE = re.compile(r"^(?:[A-Z]{1,2})?[0-9]{1,8}$")
 
 # What every tool shares, said once; what one tool does is in its own description.
 INSTRUCTIONS = (
     "PatentRef serves the USPTO PatentsView granted-patent corpus with the PatentSearch v1 grammar, plus expiry records, "
-    "claim structure, S1-D (experimental) and patent office rules. Every answer carries data_version and as_of: cite "
-    "them. Quote text, offsets and locators as given rather than paraphrasing; the answers are record facts, never legal "
-    "conclusions. Every tool is read only. A tool that needs PATENTREF_API_KEY sends it as X-Api-Key, and each call is one "
+    "claim structure, S1-D (experimental) and patent office rules. Every answer carries data_version, and each patent in it "
+    "a record_url, its page on patentref.io: cite them. Quote text, offsets and locators as given rather than paraphrasing; "
+    "the answers are record facts, never legal conclusions. Every tool is read only. A tool that needs PATENTREF_API_KEY "
+    "sends it as X-Api-Key, and each call is one "
     "request of the key's allowance: 1,000 a month and 45 a minute on a free key; answers 400 and 404 count, 403 and 429 "
     "do not. build_facts and search_disclosures send no key. An API error (400 bad argument, 403 missing or unknown key, "
     "404 not found, 429 over the allowance) comes back as the tool error with the HTTP status and reason, with no retry."
@@ -54,6 +61,21 @@ PLAN_INSTRUCTIONS = (
 # (the allowance of a key, what counts, the errors passed on). Key and allowance: https://patentref.io/llms.txt
 KEYED = "Needs PATENTREF_API_KEY; one request per call."
 KEYLESS = "Needs no API key."
+# hosted mode (https://patentref.io/mcp): the key is the request's own, in its X-Api-Key header
+HOSTED_KEYED = "Needs a PatentRef key in the X-Api-Key header; one request per call."
+HOSTED_ALLOWANCE = "Answers a few times a day without a key; with a key in the X-Api-Key header, one request per call."
+HOSTED_INSTRUCTIONS = (
+    "PatentRef serves the USPTO PatentsView granted-patent corpus with the PatentSearch v1 grammar, plus expiry records, "
+    "claim structure, S1-D (experimental) and patent office rules. Every answer carries data_version, and each patent in it "
+    "a record_url, its page on patentref.io: cite them. Quote text, offsets and locators as given rather than paraphrasing; "
+    "the answers are record facts, never legal conclusions. Every tool is read only. Send a PatentRef key in the X-Api-Key "
+    "header (or Authorization: Bearer and the key); each call is then one request of the key's allowance: 1,000 a month and "
+    "45 a minute on a free key (https://patentref.io/api/v1/meta/signup/); answers 400 and 404 count, 403 and 429 do not. "
+    "Without a key, check_patent_status, similar_patents and search_patents (10 rows at most) answer a few times a day, "
+    "build_facts and search_disclosures need no key, and the other tools answer an error that says how to get one. An API "
+    "error (400 bad argument, 403 missing or unknown key, 404 not found, 429 over the allowance) comes back as the tool error "
+    "with the HTTP status and reason, with no retry."
+)
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 _TOOLS: list[tuple[Any, str, bool]] = []   # (function, title, needs the key), in the order tools/list gives them
@@ -91,8 +113,47 @@ class ApiError(Exception):
     pass
 
 
+class Unanswered(ApiError):
+    """No answer the API counts: a network error, a 5xx, a body that is not JSON, a 403 or a 429. Hosted mode gives a
+    keyless call back to the allowance."""
+
+
 def _key():
+    call = hosted.CALL.get()
+    if call is not None:   # hosted mode: the request's own key, never the environment's
+        return call.key
     return os.environ.get("PATENTREF_API_KEY", "").strip()
+
+
+def _site() -> str:
+    call = hosted.CALL.get()
+    return call.site if call is not None else BASE
+
+
+def _cite(body: Any, headers: Any, site: str) -> Any:
+    """body with data_version (from X-Data-Version, when the body does not name it) and, on each patent in it, record_url:
+    its record page, site + /p/<patent_id>/. A patent is a dict with a patent_id of a patent number's shape and no
+    start and end (a locator names a place in a text, not a patent). A loop, not recursion; the body is changed in place."""
+    if not isinstance(body, dict):
+        return body
+    dv = headers.get("X-Data-Version") if headers is not None else None
+    if dv and "data_version" not in body:
+        body["data_version"] = dv
+    stack, seen = [body], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            pid = node.get("patent_id")
+            if (isinstance(pid, str) and PID_SHAPE.match(pid) and "record_url" not in node
+                    and not ("start" in node and "end" in node)):
+                node["record_url"] = f"{site}/p/{pid}/"
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend(v for v in node if isinstance(v, (dict, list)))
+    return body
 
 
 def _carries(obj: Any, key: str) -> bool:
@@ -122,19 +183,30 @@ def _call(path: str, params: dict[str, Any] | None = None, keyed: bool = True) -
     """GET one API path. The key goes only in the X-Api-Key header: a request whose path or query holds it (in any letter
     case, as when a tool argument is the key) is not sent, and an error or answer that names it has it replaced by
     [API key], as run_plan does."""
+    call = hosted.CALL.get()
     key = _key()
     if key and (_carries(path, key) or _carries(params, key)):
         raise ApiError("a tool argument holds the API key; the key goes only in the X-Api-Key header, never in a URL, "
                        "so the request was not sent")
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    base = BASE
+    if call is not None:   # hosted mode: the API at its own address on the server, the client's address passed on
+        base = call.api_base
+        headers.update({"User-Agent": USER_AGENT + " (hosted)", "Host": call.site.split("://", 1)[1],
+                        "X-Forwarded-Proto": "https", "X-Forwarded-For": call.client or "unknown"})
     if keyed:
-        if not key:
+        if key:
+            headers["X-Api-Key"] = key
+        elif call is not None and call.lane:
+            headers[hosted.LANE_HEADER] = hosted.LANE_VALUE   # a keyless call the allowance admitted: the API's keyless lane
+        elif call is not None:
+            raise ApiError(hosted.needs_key("this tool"))
+        else:
             raise ApiError("PATENTREF_API_KEY is not set; get a Free key at https://patentref.io/api/v1/meta/signup/")
-        headers["X-Api-Key"] = key
     try:
-        r = httpx.get(BASE + path, params=params, headers=headers, timeout=TIMEOUT)
+        r = httpx.get(base + path, params=params, headers=headers, timeout=TIMEOUT)
     except httpx.HTTPError as e:
-        raise ApiError(f"request failed: {e.__class__.__name__}") from None
+        raise Unanswered(f"request failed: {e.__class__.__name__}") from None
     if r.status_code >= 400:
         reason = r.headers.get("X-Status-Reason") or ""
         code = r.headers.get("X-Status-Reason-Code") or ""
@@ -151,12 +223,12 @@ def _call(path: str, params: dict[str, Any] | None = None, keyed: bool = True) -
                 text += ": " + json.dumps(r.json())[:300]
             except ValueError:
                 pass
-        raise ApiError(_no_key(text, key))
+        raise (Unanswered if r.status_code >= 500 or r.status_code in (403, 429) else ApiError)(_no_key(text, key))
     try:
         body = r.json()
     except ValueError:
-        raise ApiError("the API answered with a non-JSON body") from None
-    return plan._scrub(body, key)
+        raise Unanswered("the API answered with a non-JSON body") from None
+    return plan._scrub(_cite(body, r.headers, _site()), key)
 
 
 def _pid(patent_id: str) -> str:
@@ -195,7 +267,7 @@ def search_patents(
     for one number, check_patent_status."""
     params = {"q": json.dumps(q), "o": json.dumps({"size": max(1, min(int(size), 1000)), **({"after": after} if after else {})})}
     if f:
-        params["f"] = json.dumps(f)
+        params["f"] = json.dumps(f if "patent_id" in f else [*f, "patent_id"])   # 0.7.0: each row names its patent (record_url)
     if s:
         params["s"] = json.dumps(s)
     return _call("/api/v1/patent/", params)
@@ -486,14 +558,49 @@ def _plain(schema: Any) -> None:
             _plain(v)
 
 
-def build_server(mode: str = "tools") -> FastMCP:
-    """The server of one mode: tools, the 19 tools; plan, search_api and run_plan."""
-    server = FastMCP("patentref", instructions=PLAN_INSTRUCTIONS if mode == "plan" else INSTRUCTIONS, log_level="WARNING")
+SERVER_META = {"website_url": "https://patentref.io/agents/",
+               "icons_src": "https://patentref.io/brand/logo.png", "icons_type": "image/png"}
+
+
+def _fastmcp(instructions: str, **http: Any) -> FastMCP:
+    """FastMCP with the server's name, instructions, website and icon (those two where the MCP SDK takes them), and the
+    HTTP settings of hosted mode."""
+    import inspect
+
+    accepted = inspect.signature(FastMCP.__init__).parameters
+    kw: dict[str, Any] = {"instructions": instructions, "log_level": "WARNING"}
+    if "website_url" in accepted:
+        kw["website_url"] = SERVER_META["website_url"]
+    if "icons" in accepted:
+        from mcp.types import Icon
+
+        kw["icons"] = [Icon(src=SERVER_META["icons_src"], mimeType=SERVER_META["icons_type"])]
+    missing = [k for k in http if k not in accepted]
+    if missing:
+        raise RuntimeError(f"hosted mode needs a newer MCP SDK (FastMCP takes no {', '.join(missing)}); pip install -U 'mcp<2'")
+    kw.update(http)
+    return FastMCP("patentref", **kw)
+
+
+def build_server(mode: str = "tools", holder: "hosted.Holder | None" = None, store: "hosted.Store | None" = None,
+                 **http: Any) -> FastMCP:
+    """The server of one mode: tools, the 19 tools; plan, search_api and run_plan; hosted, the 19 tools as PatentRef runs
+    them at https://patentref.io/mcp (holder: the config in force; store: the allowance's counts)."""
+    server = _fastmcp(PLAN_INSTRUCTIONS if mode == "plan" else HOSTED_INSTRUCTIONS if mode == "hosted" else INSTRUCTIONS, **http)
     if hasattr(getattr(server, "_mcp_server", None), "version"):
         server._mcp_server.version = __version__   # serverInfo.version: this package's version, not the MCP SDK's
     if mode == "plan":
         for fn, title in ((search_api, "Search the API spec"), (run_plan, "Run GET requests")):
             server.tool(title=title, description=summary(fn), annotations=READ_ONLY)(fn)
+    elif mode == "hosted":
+        if holder is None:
+            raise ValueError("hosted mode needs its config")
+        allowance = set(holder.get().tools)
+        for fn, title, keyed in _TOOLS:
+            note = HOSTED_ALLOWANCE if fn.__name__ in allowance else HOSTED_KEYED if keyed else KEYLESS
+            server.tool(name=fn.__name__, title=title, description=f"{summary(fn)} {note}",
+                        annotations=READ_ONLY)(_hosted_tool(fn, keyed, holder, store))
+        _health_route(server, holder, store)
     else:
         for fn, title, keyed in _TOOLS:
             server.tool(title=title, description=f"{summary(fn)} {KEYED if keyed else KEYLESS}", annotations=READ_ONLY)(fn)
@@ -504,6 +611,82 @@ def build_server(mode: str = "tools") -> FastMCP:
         _plain(t.parameters)
         _plain(getattr(t, "output_schema", None))
     return server
+
+
+def _request():
+    """The HTTP request behind the tool call being run (a Starlette request in streamable HTTP), or None."""
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+
+        return request_ctx.get().request
+    except (LookupError, ImportError, AttributeError):
+        return None
+
+
+def _hosted_tool(fn, keyed: bool, holder: "hosted.Holder", store: "hosted.Store | None"):
+    """The tool as hosted mode runs it: the request's key or the keyless allowance, then the tool itself in a worker
+    thread with that call in force (the tools send one blocking request each), then the answer with the allowance left."""
+    import anyio
+
+    name = fn.__name__
+
+    @functools.wraps(fn)
+    async def run(**kwargs: Any) -> dict[str, Any]:
+        cfg = holder.get()
+        req = _request()
+        headers = req.headers if req is not None else {}
+        remote = req.client.host if req is not None and req.client else ""
+        client = hosted.client_address(remote, headers.get("x-forwarded-for"), cfg)
+        session = headers.get("mcp-session-id") or ""
+        key = hosted.key_from(headers)
+        try:
+            call = hosted.plan_call(cfg, store, name, keyed, key, client, session)
+        except hosted.Refused as e:
+            raise ApiError(str(e)) from None
+        if call.lane:   # the keyless allowance's small pages
+            if name == "search_patents":
+                kwargs["size"] = max(1, min(int(kwargs.get("size", 25)), cfg.search_size_max))
+            elif name == "similar_patents":
+                kwargs["n"] = max(1, min(int(kwargs.get("n", 20)), cfg.similar_n_max))
+
+        def work() -> dict[str, Any]:
+            token = hosted.CALL.set(call)
+            try:
+                return fn(**kwargs)
+            finally:
+                hosted.CALL.reset(token)
+
+        try:
+            out = await anyio.to_thread.run_sync(work)
+        except Unanswered:
+            hosted.finish(store, call, answered=False)
+            raise
+        except Exception:
+            hosted.finish(store, call, answered=True)   # the API answered (an error it counts: 400, 404); the answer is spent
+            raise
+        hosted.finish(store, call, answered=True)
+        if call.lane and isinstance(out, dict):
+            out["keyless"] = {"answers_left_today": call.left, "counted_per": call.per, "get_a_free_key": hosted.SIGNUP,
+                              "send_it_in": "X-Api-Key"}
+        return out
+
+    return run
+
+
+def _health_route(server: FastMCP, holder: "hosted.Holder", store: "hosted.Store | None") -> None:
+    """GET /health: the version, the mode and the allowance in force; the web server routes only /mcp, so it is for checks on
+    the server itself."""
+    from starlette.responses import JSONResponse
+
+    @server.custom_route("/health", methods=["GET"])
+    async def health(request):   # noqa: ARG001 - the request is Starlette's
+        cfg = holder.get()
+        manager = getattr(server, "_session_manager", None)
+        sessions = len(getattr(manager, "_server_instances", {}) or {}) if manager is not None else None
+        body = {"ok": True, "server": "patentref-mcp", "version": __version__, "mode": "hosted",
+                "keyless": cfg.public(), "config_error": holder.error or None, "sessions": sessions,
+                "max_sessions": cfg.max_sessions, "keyless_answers_today": store.day_counts(hosted.utc_day()) if store else None}
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
 
 def _mode() -> str:
@@ -528,8 +711,15 @@ def main(argv=None):
                     help="serve streamable HTTP at http://HOST:PORT/mcp from this machine instead of stdio")
     ap.add_argument("--host", default="127.0.0.1", help="the address to listen on with --http (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8787, help="the port to listen on with --http (default 8787)")
+    ap.add_argument("--hosted", action="store_true",
+                    help="with --http: hosted mode, as PatentRef runs it at https://patentref.io/mcp (each request's own key in "
+                         "X-Api-Key or Authorization: Bearer, a small keyless allowance; see --config)")
+    ap.add_argument("--config", default=os.environ.get("PATENTREF_MCP_CONFIG", "/etc/patentref-mcp/hosted.json"),
+                    help="hosted mode's config file (JSON; default /etc/patentref-mcp/hosted.json or PATENTREF_MCP_CONFIG)")
     ap.add_argument("--version", action="version", version=f"patentref-mcp {__version__}")
     a = ap.parse_args(argv)
+    if a.hosted:
+        return serve_hosted(a)
     if not _key():
         print("patentref-mcp: PATENTREF_API_KEY is not set; keyed tools will answer an error", file=sys.stderr)
     if a.http:
@@ -539,5 +729,38 @@ def main(argv=None):
         mcp.run(transport="stdio")
 
 
+def serve_hosted(a) -> int:
+    """Hosted mode: the config, the allowance's counts, the server and uvicorn (no access log: the client addresses stay
+    out of the journal; X-Forwarded-For is read by the allowance itself, from the trusted proxies only)."""
+    if not a.http:
+        print("patentref-mcp: --hosted needs --http", file=sys.stderr)
+        return 2
+    if os.environ.get("PATENTREF_API_KEY", "").strip():
+        print("patentref-mcp: hosted mode answers each request with that request's own key; unset PATENTREF_API_KEY",
+              file=sys.stderr)
+        return 2
+    try:
+        holder = hosted.Holder(a.config)
+    except hosted.ConfigError as e:
+        print(f"patentref-mcp: {e}", file=sys.stderr)
+        return 2
+    cfg = holder.get()
+    store = hosted.Store(os.path.join(cfg.state_dir, "keyless.sqlite3"))
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=list(cfg.allowed_hosts),
+                                         allowed_origins=list(cfg.allowed_origins))
+    server = build_server("hosted", holder, store, host=a.host, port=a.port, json_response=True, stateless_http=False,
+                          max_sessions=cfg.max_sessions, session_idle_timeout=cfg.session_idle_seconds,
+                          transport_security=security)
+    import uvicorn
+
+    config = uvicorn.Config(server.streamable_http_app(), host=a.host, port=a.port, log_level="warning", access_log=False,
+                            proxy_headers=False, server_header=False, date_header=True)
+    print(f"patentref-mcp {__version__}: hosted mode on http://{a.host}:{a.port}/mcp (config {a.config})", file=sys.stderr)
+    uvicorn.Server(config).run()
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
