@@ -12,13 +12,18 @@ What differs from the two local modes (stdio and --http on your own machine):
   and search_patents, at most search_size_max rows) a few times a UTC day: counted per MCP session for the addresses of
   the platforms the config lists (Claude and ChatGPT send many people's calls from a few addresses), and per client
   address for everyone else, under a cap per platform and a cap for everyone together. Past a limit the tool answers an
-  error that says which limit and where to get a free key. The counts live in a small SQLite file in the state folder;
+  error that says which limit and where to get a free key. A keyless call the API did not answer (a network error, a
+  timeout, a 5xx, a 403 or a 429) is given back, at most refunds_per_day times a day for its address (or its platform
+  session) and all_day times for everyone; past that it stays spent. The counts live in a small SQLite file in the state folder;
   an address is kept only as a hash with the day, and a day's rows are deleted two days later. The same file keeps the
   number of keyless answers a day per tool (counts only) for PatentRef's daily counts.
 - The API is reached at its own address on the server (api_base), with the client's address in X-Forwarded-For so the
   API's per-address limits see the client. A keyless call also carries X-PatentRef-Keyless: mcp; the API honours it only
   from the server itself (its keyless lane: three read-only paths, small pages, not counted in usage figures), and the
   web server removes the header from every request it passes on.
+- Sessions: at most max_sessions open, each dropped after session_idle_seconds without a request; one client address may
+  open at most max_new_sessions_per_address new sessions in any session_idle_seconds (server.SessionCap; a platform's
+  addresses, shared by many users, are bounded by max_sessions alone).
 - GET /health answers the server's version, its mode and the numbers of the allowance in force (the web server does not
   route it; it is for checks on the server itself).
 
@@ -49,18 +54,20 @@ KEEP_DAYS = 2
 DEFAULTS: dict[str, Any] = {
     "keyless": {"per_session_day": 5, "per_address_day": 5, "per_platform_day": 300, "all_day": 1000,
                 "tools": ["check_patent_status", "similar_patents", "search_patents"],
-                "search_size_max": 10, "similar_n_max": 10},
+                "search_size_max": 10, "similar_n_max": 10, "refunds_per_day": 10},
     "platforms": {"claude": ["160.79.104.0/21", "153.61.208.0/20"], "chatgpt": []},
-    "trusted_proxies": ["127.0.0.1/32", "::1/128", "172.16.0.0/12"],
+    "trusted_proxies": ["127.0.0.1/32", "::1/128", "172.17.0.1/32", "172.18.0.0/16"],
     "api_base": "http://127.0.0.1:8765",
     "site": "https://patentref.io",
     "allowed_hosts": ["patentref.io", "127.0.0.1:*", "172.17.0.1:*"],
     "allowed_origins": ["https://patentref.io"],
-    "max_sessions": 1000,
-    "session_idle_seconds": 900,
+    "max_sessions": 4000,
+    "session_idle_seconds": 300,
+    "max_new_sessions_per_address": 20,
     "state_dir": "/var/lib/patentref-mcp",
 }
-LIMITS = ("per_session_day", "per_address_day", "per_platform_day", "all_day", "search_size_max", "similar_n_max")
+LIMITS = ("per_session_day", "per_address_day", "per_platform_day", "all_day", "search_size_max", "similar_n_max",
+          "refunds_per_day")
 
 
 class ConfigError(Exception):
@@ -76,6 +83,7 @@ class Config:
     tools: tuple[str, ...]
     search_size_max: int
     similar_n_max: int
+    refunds_per_day: int
     platforms: dict[str, tuple[Any, ...]]
     trusted: tuple[Any, ...]
     api_base: str
@@ -84,6 +92,7 @@ class Config:
     allowed_origins: tuple[str, ...]
     max_sessions: int
     session_idle_seconds: float
+    max_new_sessions_per_address: int
     state_dir: str
     path: str = ""
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
@@ -93,7 +102,7 @@ class Config:
         return {"per_session_day": self.per_session_day, "per_address_day": self.per_address_day,
                 "per_platform_day": self.per_platform_day, "all_day": self.all_day, "tools": list(self.tools),
                 "search_size_max": self.search_size_max, "similar_n_max": self.similar_n_max,
-                "platforms": sorted(self.platforms)}
+                "refunds_per_day": self.refunds_per_day, "platforms": sorted(self.platforms)}
 
 
 def _nets(items: Any, what: str) -> tuple[Any, ...]:
@@ -153,11 +162,16 @@ def parse(raw: dict[str, Any], path: str = "") -> Config:
         raise ConfigError("max_sessions must be a whole number of at least 1")
     if isinstance(idle, bool) or not isinstance(idle, (int, float)) or not 1 <= idle <= 86400:
         raise ConfigError("session_idle_seconds must be from 1 to 86,400")
+    nsa = raw.get("max_new_sessions_per_address", DEFAULTS["max_new_sessions_per_address"])
+    if isinstance(nsa, bool) or not isinstance(nsa, int) or nsa < 1:
+        raise ConfigError("max_new_sessions_per_address must be a whole number of at least 1")
     return Config(per_session_day=kl["per_session_day"], per_address_day=kl["per_address_day"],
                   per_platform_day=kl["per_platform_day"], all_day=kl["all_day"], tools=tuple(tools),
-                  search_size_max=kl["search_size_max"], similar_n_max=kl["similar_n_max"], platforms=platforms,
+                  search_size_max=kl["search_size_max"], similar_n_max=kl["similar_n_max"],
+                  refunds_per_day=kl["refunds_per_day"], platforms=platforms,
                   trusted=trusted, api_base=api_base, site=site, allowed_hosts=texts("allowed_hosts"),
                   allowed_origins=texts("allowed_origins"), max_sessions=ms, session_idle_seconds=float(idle),
+                  max_new_sessions_per_address=nsa,
                   state_dir=text("state_dir"), path=path, raw=raw)
 
 
@@ -332,10 +346,32 @@ class Store:
                 self._con.execute("ROLLBACK")
                 raise
 
-    def refund(self, day: str, subjects: list[tuple[str, int]]) -> None:
+    def refund(self, day: str, subjects: list[tuple[str, int]], cap: int | None = None, all_cap: int | None = None) -> bool:
+        """The answer taken for a call the API did not answer, given back to each subject; with cap, at most cap a day for
+        the call's own subject (its address, or its session for a platform's calls) and at most all_cap a day for every
+        caller together, counted under "r:<subject>" and "r:all". False when a cap is reached: the answer stays spent."""
         with self._lock:
-            for subj, _ in subjects:
-                self._con.execute("UPDATE keyless_counts SET n = MAX(0, n - 1) WHERE day = ? AND subject = ?", (day, subj))
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                if cap is not None and subjects:
+                    for rs, lim in (("r:" + subjects[0][0], cap), ("r:all", all_cap)):
+                        if lim is None:
+                            continue
+                        row = self._con.execute("SELECT n FROM keyless_counts WHERE day = ? AND subject = ?",
+                                                (day, rs)).fetchone()
+                        if (row[0] if row else 0) >= lim:
+                            self._con.execute("ROLLBACK")
+                            return False
+                    for rs in ("r:" + subjects[0][0], "r:all"):
+                        self._con.execute("INSERT INTO keyless_counts(day, subject, n) VALUES (?, ?, 1) "
+                                          "ON CONFLICT(day, subject) DO UPDATE SET n = n + 1", (day, rs))
+                for subj, _ in subjects:
+                    self._con.execute("UPDATE keyless_counts SET n = MAX(0, n - 1) WHERE day = ? AND subject = ?", (day, subj))
+                self._con.execute("COMMIT")
+                return True
+            except Exception:
+                self._con.execute("ROLLBACK")
+                raise
 
     def note(self, day: str, tool: str, kind: str) -> None:
         with self._lock:
@@ -369,6 +405,8 @@ class Call:
     per: str = ""
     tool: str = ""
     kind: str = ""
+    refund_cap: int | None = None   # the refunds a day for the call's own subject (keyless.refunds_per_day)
+    refund_all: int | None = None   # and for every caller together (keyless.all_day)
 
 
 CALL: contextvars.ContextVar[Call | None] = contextvars.ContextVar("patentref_mcp_call", default=None)
@@ -428,14 +466,17 @@ def plan_call(cfg: Config, store: Store | None, tool: str, keyed_tool: bool, key
         store.note(day, tool, "refused")
         raise Refused(refusal(cfg, used, platform, ts))
     call.lane, call.day, call.subjects, call.left, call.kind = True, day, subjects, left, kind
+    call.refund_cap, call.refund_all = cfg.refunds_per_day, cfg.all_day
     return call
 
 
 def finish(store: Store | None, call: Call, answered: bool) -> None:
-    """After the API call: a keyless call that got no answer (a network error or a 5xx) gives its answer back."""
+    """After the API call: a keyless call that got no answer (a network error, a timeout, a 5xx, a 403 or a 429) gives its
+    answer back, at most keyless.refunds_per_day times a day for its address (or its session, for a platform's calls) and
+    all_day times for everyone; past that, the answer stays spent and is noted as refused."""
     if store is None or not call.lane:
         return
     if answered:
         store.note(call.day, call.tool, call.kind)
-    else:
-        store.refund(call.day, call.subjects)
+    elif not store.refund(call.day, call.subjects, call.refund_cap, call.refund_all):
+        store.note(call.day, call.tool, "unanswered")

@@ -525,7 +525,8 @@ def test_the_package_imports_only_the_standard_library_the_mcp_sdk_httpx_and_pyd
                "pydantic_core",   # 0.6.1: pydantic's own core, to measure search_api's answer as the MCP SDK writes it
                "fnmatch", "gzip", "hashlib", "importlib", "math", "pathlib", "re", "tempfile", "time", "urllib",
                # 0.7.0, hosted mode: the standard library's, and the MCP SDK's own dependencies (its server runs on them)
-               "contextvars", "dataclasses", "datetime", "functools", "inspect", "ipaddress", "sqlite3", "threading",
+               "collections", "contextvars", "dataclasses", "datetime", "functools", "inspect", "ipaddress", "sqlite3",
+               "threading",
                "anyio", "starlette", "uvicorn"}
     for p in sorted((ROOT / "patentref_mcp").glob("*.py")):
         names = set()

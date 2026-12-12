@@ -405,3 +405,90 @@ def test_hosted_mode_will_not_start_with_a_key_in_the_environment(monkeypatch, t
     assert server.main(["--http", "--hosted", "--config", str(tmp_path / "none.json")]) == 2
     assert "cannot read" in capsys.readouterr().err
     assert server.main(["--hosted"]) == 2
+
+
+def test_new_sessions_are_capped_per_address_and_a_platform_is_not(tmp_path):
+    """SessionCap: a POST to /mcp with no Mcp-Session-Id opens a session; one address may open max_new_sessions_per_address
+    in session_idle_seconds, then 429; a request in a session, another address and a platform's address go on."""
+    import asyncio
+
+    (tmp_path / "h.json").write_text(json.dumps({"max_new_sessions_per_address": 2, "session_idle_seconds": 300,
+                                                 "platforms": {"testplat": ["198.51.100.128/25"]},
+                                                 "trusted_proxies": ["127.0.0.1/32"], "state_dir": str(tmp_path / "s")}))
+    holder = hosted.Holder(str(tmp_path / "h.json"))
+    seen, now = [], [1000.0]
+
+    async def inner(scope, receive, send):
+        seen.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    cap = server.SessionCap(inner, holder, clock=lambda: now[0])
+
+    def post(xff, sid=None, path="/mcp", method="POST"):
+        headers = [(b"x-forwarded-for", xff.encode())] + ([(b"mcp-session-id", sid.encode())] if sid else [])
+        out = {}
+
+        async def send(m):
+            if m["type"] == "http.response.start":
+                out["status"] = m["status"]
+                out["headers"] = dict(m["headers"])
+            else:
+                out["body"] = m.get("body", b"")
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+        scope = {"type": "http", "method": method, "path": path, "client": ("127.0.0.1", 5000), "headers": headers}
+        asyncio.run(cap(scope, receive, send))
+        return out
+
+    a = "203.0.113.7"
+    assert [post(a)["status"] for _ in range(2)] == [200, 200]
+    third = post(a)
+    assert third["status"] == 429 and third["headers"][b"retry-after"] == b"300"
+    assert "Too many new MCP sessions from this address" in json.loads(third["body"])["error"]["message"]
+    assert post(a, sid="abc")["status"] == 200   # a request in an open session is not a new session
+    assert post(a, method="GET")["status"] == 200 and post(a, path="/health")["status"] == 200
+    assert post("203.0.113.8")["status"] == 200   # another address
+    assert [post("198.51.100.200")["status"] for _ in range(5)] == [200] * 5   # a platform's address: max_sessions alone
+    now[0] += 301
+    assert post(a)["status"] == 200   # the window has passed
+
+
+def test_refunds_are_capped_per_subject_and_for_everyone(tmp_path):
+    store = hosted.Store(str(tmp_path / "k.sqlite3"))
+    day, subj = "2026-12-12", [("a:x", 5), ("all", 1000)]
+    for _ in range(3):
+        assert store.take(day, subj)[0] is None
+    assert store.refund(day, subj, cap=2, all_cap=1000) is True
+    assert store.refund(day, subj, cap=2, all_cap=1000) is True
+    assert store.refund(day, subj, cap=2, all_cap=1000) is False   # the third refund of the day: the answer stays spent
+    n = store._con.execute("SELECT n FROM keyless_counts WHERE day = ? AND subject = 'a:x'", (day,)).fetchone()[0]
+    assert n == 1   # three taken, two given back
+    other = [("a:y", 5), ("all", 1000)]
+    assert store.take(day, other)[0] is None
+    assert store.refund(day, other, cap=2, all_cap=2) is False   # every caller's refunds (r:all) at its cap
+    assert store.refund(day, other) is True   # no cap: as before
+
+
+def test_finish_counts_an_unanswered_call_once_its_refunds_are_used_up(tmp_path):
+    cfg = cfg_of(keyless={"per_address_day": 9, "refunds_per_day": 1})
+    store = hosted.Store(str(tmp_path / "k.sqlite3"))
+    c1 = hosted.plan_call(cfg, store, "check_patent_status", True, "", "203.0.113.9", "", ts=1_765_500_000)
+    hosted.finish(store, c1, answered=False)   # given back
+    c2 = hosted.plan_call(cfg, store, "check_patent_status", True, "", "203.0.113.9", "", ts=1_765_500_000)
+    assert c2.left == 8 and c1.refund_cap == 1
+    hosted.finish(store, c2, answered=False)   # the refund of the day is used: spent, noted as unanswered
+    c3 = hosted.plan_call(cfg, store, "check_patent_status", True, "", "203.0.113.9", "", ts=1_765_500_000)
+    assert c3.left == 7   # c1 given back, c2 spent, c3 taken: 2 of 9
+    assert store.day_counts(c1.day)["check_patent_status"] == {"unanswered": 1}
+
+
+def test_the_defaults_of_the_session_and_refund_limits():
+    c = hosted.parse({})
+    got = (c.max_sessions, c.session_idle_seconds, c.max_new_sessions_per_address, c.refunds_per_day)
+    assert got == (4000, 300.0, 20, 10)
+    assert [str(n) for n in c.trusted] == ["127.0.0.1/32", "::1/128", "172.17.0.1/32", "172.18.0.0/16"]
+    for bad in ({"max_new_sessions_per_address": 0}, {"keyless": {"refunds_per_day": -1}}):
+        with pytest.raises(hosted.ConfigError):
+            hosted.parse(bad)

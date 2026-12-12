@@ -52,7 +52,7 @@ A free key allows 1,000 requests a month and 45 a minute. Each call of a keyed t
 
 Check an install: `python -m patentref_mcp.smoke 10000364` starts the server over stdio, lists its tools, makes two tool calls and prints the transcript; `python -m patentref_mcp.smoke 10000364 --http https://patentref.io/mcp` does the same against a URL (with no key: the keyless allowance). `patentref-mcp --version` prints the version.
 
-Hosted mode, as PatentRef runs it: `patentref-mcp --http --hosted --config /etc/patentref-mcp/hosted.json --host 172.17.0.1 --port 8790`. It answers each request with that request's own key and will not start while `PATENTREF_API_KEY` is set; the config file (JSON) holds the keyless allowance and is read again when it changes. The module text of `patentref_mcp/hosted.py` describes it.
+Hosted mode, as PatentRef runs it: `patentref-mcp --http --hosted --config /etc/patentref-mcp/hosted.json --host 172.17.0.1 --port 8790`. It answers each request with that request's own key and will not start while `PATENTREF_API_KEY` is set; the config file (JSON) holds the keyless allowance and is read again when it changes. One address may open at most `max_new_sessions_per_address` new MCP sessions (20) in `session_idle_seconds` (300), a platform's addresses excepted, and a keyless call the API did not answer is given back at most `keyless.refunds_per_day` times (10) a day per address or platform session. The module text of `patentref_mcp/hosted.py` describes it.
 
 ## Tools
 

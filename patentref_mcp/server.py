@@ -21,6 +21,8 @@ import logging
 import os
 import re
 import sys
+import threading
+import time
 from typing import Annotated, Any, Literal, get_args
 
 import httpx
@@ -729,6 +731,55 @@ def main(argv=None):
         mcp.run(transport="stdio")
 
 
+class SessionCap:
+    """ASGI, in front of hosted mode's app: a POST to /mcp with no Mcp-Session-Id opens a session, and each client address
+    may open at most max_new_sessions_per_address of them in any session_idle_seconds, so one address cannot take the
+    server's session slots (max_sessions). A platform's addresses (Claude's, ChatGPT's) are shared by many users and are
+    bounded by max_sessions alone. Past the cap: HTTP 429 with a JSON-RPC error and Retry-After; nothing else changes."""
+
+    def __init__(self, app, holder, clock=time.monotonic):
+        self.app, self.holder, self.clock = app, holder, clock
+        self._opened: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._swept = 0.0
+
+    def admit(self, addr: str, cfg) -> bool:
+        import collections
+
+        now, win = self.clock(), cfg.session_idle_seconds
+        with self._lock:
+            if now - self._swept > 60:   # drop the addresses with no session opened in the window
+                for a in [a for a, q in self._opened.items() if not q or q[-1] <= now - win]:
+                    del self._opened[a]
+                self._swept = now
+            q = self._opened.setdefault(addr, collections.deque())
+            while q and q[0] <= now - win:
+                q.popleft()
+            if len(q) >= cfg.max_new_sessions_per_address:
+                return False
+            q.append(now)
+            return True
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "POST" and str(scope.get("path", "")).rstrip("/") == "/mcp":
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+            if not headers.get("mcp-session-id"):
+                cfg = self.holder.get()
+                peer = (scope.get("client") or ("", 0))[0]
+                addr = hosted.client_address(peer, headers.get("x-forwarded-for"), cfg)
+                if not hosted.platform_of(addr, cfg) and not self.admit(addr, cfg):
+                    wait = int(cfg.session_idle_seconds)
+                    body = json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": (
+                        f"Too many new MCP sessions from this address: at most {cfg.max_new_sessions_per_address} in "
+                        f"{wait} seconds. Reuse a session (its Mcp-Session-Id), or try again in a few minutes.")}}).encode()
+                    await send({"type": "http.response.start", "status": 429, "headers": [
+                        (b"content-type", b"application/json"), (b"retry-after", str(wait).encode()),
+                        (b"content-length", str(len(body)).encode())]})
+                    await send({"type": "http.response.body", "body": body})
+                    return
+        await self.app(scope, receive, send)
+
+
 def serve_hosted(a) -> int:
     """Hosted mode: the config, the allowance's counts, the server and uvicorn (no access log: the client addresses stay
     out of the journal; X-Forwarded-For is read by the allowance itself, from the trusted proxies only)."""
@@ -755,7 +806,8 @@ def serve_hosted(a) -> int:
                           transport_security=security)
     import uvicorn
 
-    config = uvicorn.Config(server.streamable_http_app(), host=a.host, port=a.port, log_level="warning", access_log=False,
+    config = uvicorn.Config(SessionCap(server.streamable_http_app(), holder), host=a.host, port=a.port, log_level="warning",
+                            access_log=False,
                             proxy_headers=False, server_header=False, date_header=True)
     print(f"patentref-mcp {__version__}: hosted mode on http://{a.host}:{a.port}/mcp (config {a.config})", file=sys.stderr)
     uvicorn.Server(config).run()
