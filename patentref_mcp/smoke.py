@@ -1,6 +1,7 @@
 """End-to-end smoke test over stdio: starts the server as a child process, speaks MCP to it (initialize,
 tools/list, check_patent_status, similar_patents; in plan mode search_api and run_plan) and prints the
-transcript. The key comes from the environment and never appears in the output.
+transcript. The key comes from the environment and never appears in the output; with --http it goes in the X-Api-Key
+header (https://patentref.io/mcp with no key answers on its keyless allowance).
 
   python3 -m patentref_mcp.smoke 10000364 [--http http://127.0.0.1:8787/mcp]
 """
@@ -29,7 +30,8 @@ async def run_http(pid, url):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
-    async with streamablehttp_client(url) as (read, write, _):
+    key = os.environ.get("PATENTREF_API_KEY", "").strip()   # a hosted endpoint takes it in X-Api-Key; none: the keyless allowance
+    async with streamablehttp_client(url, headers={"X-Api-Key": key} if key else None) as (read, write, _):
         async with ClientSession(read, write) as session:
             await _drive(session, pid, "streamable-http " + url)
 
