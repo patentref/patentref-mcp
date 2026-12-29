@@ -2,21 +2,33 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.patentref/patentref-mcp",
   "title": "PatentRef",
-  "description": "PatentsView-compatible US patent API: claim trees, patent briefs and search, grants 1976 to now.",
+  "description": "US patent search, claim trees, briefs and status records. Hosted endpoint, 19 read-only tools.",
   "version": "0.7.0",
-  "websiteUrl": "https://patentref.io/docs/",
+  "websiteUrl": "https://patentref.io/",
   "repository": {
     "url": "https://github.com/patentref/patentref-mcp",
     "source": "github"
   },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://patentref.io/mcp",
+      "headers": [
+        {
+          "name": "X-Api-Key",
+          "description": "Optional. Five keyless answers a day; a free key at https://patentref.io/api/v1/meta/signup/ covers the rest.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "patentref-mcp",
       "version": "0.7.0",
-      "transport": {
-        "type": "stdio"
-      },
+      "transport": { "type": "stdio" },
       "environmentVariables": [
         {
           "name": "PATENTREF_API_KEY",
@@ -26,29 +38,7 @@
         },
         {
           "name": "PATENTREF_BASE",
-          "description": "The API's scheme and host (default https://patentref.io)",
-          "isRequired": false,
-          "isSecret": false
-        },
-        {
-          "name": "PATENTREF_MCP_MODE",
-          "description": "plan for two tools, search_api and run_plan, in place of the 19; unset for the 19 tools",
-          "isRequired": false,
-          "isSecret": false
-        }
-      ]
-    }
-  ],
-  "remotes": [
-    {
-      "type": "streamable-http",
-      "url": "https://patentref.io/mcp",
-      "headers": [
-        {
-          "name": "X-Api-Key",
-          "description": "Your PatentRef API key (a free key at https://patentref.io/api/v1/meta/signup/); without it, three tools answer a few times a day",
-          "isRequired": false,
-          "isSecret": true
+          "description": "The API's scheme and host (default https://patentref.io)"
         }
       ]
     }
